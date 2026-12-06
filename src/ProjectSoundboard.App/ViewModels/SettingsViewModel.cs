@@ -23,6 +23,7 @@ public enum SettingsSection
     Performance,
     Notifications,
     Accessibility,
+    StreamOverlay,
     Backup,
     Advanced
 }
@@ -84,6 +85,13 @@ public sealed partial class SettingsViewModel : ObservableObject
         RefreshFolders();
         RefreshBackups();
         RefreshCrashReports();
+
+        _services.Overlay.StatusChanged += (_, _) =>
+        {
+            OnPropertyChanged(nameof(OverlayUrl));
+            OnPropertyChanged(nameof(OverlayStatusText));
+            OnPropertyChanged(nameof(OverlayIsRunning));
+        };
     }
 
     [ObservableProperty] private SettingsSection _section = SettingsSection.General;
@@ -175,6 +183,33 @@ public sealed partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private bool _reducedMotion;
     [ObservableProperty] private ColorBlindMode _colorBlindMode;
     [ObservableProperty] private bool _alwaysShowFocusOutline;
+
+    // ---- Stream overlay (OBS) ---------------------------------------------
+
+    [ObservableProperty] private bool _overlayEnabled;
+    [ObservableProperty] private int _overlayPort;
+    [ObservableProperty] private OverlayTheme _overlayTheme;
+    [ObservableProperty] private OverlayCover _overlayCover;
+    [ObservableProperty] private bool _overlayMagicColors;
+    [ObservableProperty] private string _overlayTintColor = "#1DB954";
+    [ObservableProperty] private bool _overlayCoverGlow;
+    [ObservableProperty] private bool _overlayCoverBlur;
+    [ObservableProperty] private bool _overlayShowVisualizer;
+    [ObservableProperty] private bool _overlaySplitArtistTitle;
+    [ObservableProperty] private bool _overlayShowPreviews;
+    [ObservableProperty] private bool _overlayKeepLastSound;
+    [ObservableProperty] private int _overlayHideDelaySeconds;
+
+    public IReadOnlyList<OverlayTheme> OverlayThemes { get; } = Enum.GetValues<OverlayTheme>();
+    public IReadOnlyList<OverlayCover> OverlayCovers { get; } = Enum.GetValues<OverlayCover>();
+
+    public string OverlayUrl => _services.Overlay.Url;
+
+    public bool OverlayIsRunning => _services.Overlay.IsRunning;
+
+    public string OverlayStatusText =>
+        _services.Overlay.IsRunning ? $"Running — OBS can reach it at {_services.Overlay.Url}"
+        : _services.Overlay.LastError ?? "Switched off.";
 
     // ---- Advanced / developer ---------------------------------------------
 
@@ -273,6 +308,20 @@ public sealed partial class SettingsViewModel : ObservableObject
         ColorBlindMode = s.Accessibility.ColorBlindMode;
         AlwaysShowFocusOutline = s.Accessibility.AlwaysShowFocusOutline;
 
+        OverlayEnabled = s.Overlay.Enabled;
+        OverlayPort = s.Overlay.Port;
+        OverlayTheme = s.Overlay.Theme;
+        OverlayCover = s.Overlay.Cover;
+        OverlayMagicColors = s.Overlay.MagicColors;
+        OverlayTintColor = s.Overlay.TintColor;
+        OverlayCoverGlow = s.Overlay.CoverGlow;
+        OverlayCoverBlur = s.Overlay.CoverBlur;
+        OverlayShowVisualizer = s.Overlay.ShowVisualizer;
+        OverlaySplitArtistTitle = s.Overlay.SplitArtistTitle;
+        OverlayShowPreviews = s.Overlay.ShowPreviews;
+        OverlayKeepLastSound = s.Overlay.KeepLastSound;
+        OverlayHideDelaySeconds = s.Overlay.HideDelaySeconds;
+
         VerboseLogging = s.Advanced.VerboseLogging;
         DeveloperMode = s.Advanced.DeveloperMode;
         AllowFileRenaming = s.Advanced.AllowFileRenaming;
@@ -348,6 +397,20 @@ public sealed partial class SettingsViewModel : ObservableObject
         s.Accessibility.ReducedMotion = ReducedMotion;
         s.Accessibility.ColorBlindMode = ColorBlindMode;
         s.Accessibility.AlwaysShowFocusOutline = AlwaysShowFocusOutline;
+
+        s.Overlay.Enabled = OverlayEnabled;
+        s.Overlay.Port = OverlayPort;
+        s.Overlay.Theme = OverlayTheme;
+        s.Overlay.Cover = OverlayCover;
+        s.Overlay.MagicColors = OverlayMagicColors;
+        s.Overlay.TintColor = OverlayTintColor;
+        s.Overlay.CoverGlow = OverlayCoverGlow;
+        s.Overlay.CoverBlur = OverlayCoverBlur;
+        s.Overlay.ShowVisualizer = OverlayShowVisualizer;
+        s.Overlay.SplitArtistTitle = OverlaySplitArtistTitle;
+        s.Overlay.ShowPreviews = OverlayShowPreviews;
+        s.Overlay.KeepLastSound = OverlayKeepLastSound;
+        s.Overlay.HideDelaySeconds = Math.Clamp(OverlayHideDelaySeconds, 0, 60);
 
         s.Advanced.VerboseLogging = VerboseLogging;
         s.Advanced.DeveloperMode = DeveloperMode;
@@ -454,6 +517,72 @@ public sealed partial class SettingsViewModel : ObservableObject
     partial void OnDeveloperModeChanged(bool value) => Save();
     partial void OnAllowFileRenamingChanged(bool value) => Save();
     partial void OnMetadataAutosaveSecondsChanged(int value) => Save();
+
+    // The overlay page re-reads its look on every request, so only switching it on or off
+    // and moving it to another port need the server itself to do anything.
+    partial void OnOverlayEnabledChanged(bool value) { Save(); ApplyOverlay(); }
+    partial void OnOverlayPortChanged(int value) { Save(); ApplyOverlay(); }
+    partial void OnOverlayThemeChanged(OverlayTheme value) => Save();
+    partial void OnOverlayCoverChanged(OverlayCover value) => Save();
+    partial void OnOverlayMagicColorsChanged(bool value) => Save();
+    partial void OnOverlayTintColorChanged(string value) => Save();
+    partial void OnOverlayCoverGlowChanged(bool value) => Save();
+    partial void OnOverlayCoverBlurChanged(bool value) => Save();
+    partial void OnOverlayShowVisualizerChanged(bool value) => Save();
+    partial void OnOverlaySplitArtistTitleChanged(bool value) => Save();
+    partial void OnOverlayShowPreviewsChanged(bool value) => Save();
+    partial void OnOverlayKeepLastSoundChanged(bool value) => Save();
+    partial void OnOverlayHideDelaySecondsChanged(int value) => Save();
+
+    private void ApplyOverlay()
+    {
+        if (_loading) return;
+        _services.Overlay.Apply();
+    }
+
+    [RelayCommand]
+    private void CopyOverlayUrl()
+    {
+        try
+        {
+            Clipboard.SetText(_services.Overlay.Url);
+            StatusText = "Overlay address copied — paste it into the URL box of an OBS Browser source.";
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"Could not copy the address: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
+    private void OpenOverlayInBrowser()
+    {
+        if (!_services.Overlay.IsRunning)
+        {
+            StatusText = "Switch the overlay on first.";
+            return;
+        }
+
+        try { Process.Start(new ProcessStartInfo(_services.Overlay.Url) { UseShellExecute = true }); }
+        catch (Exception ex) { StatusText = $"Could not open the browser: {ex.Message}"; }
+    }
+
+    /// <summary>
+    /// Put a card on the overlay without playing anything, so it can be lined up in OBS
+    /// without the sound going out to the stream. Uses the selected sound when there is one.
+    /// </summary>
+    [RelayCommand]
+    private void ShowOverlayTestCard()
+    {
+        if (!_services.Overlay.IsRunning)
+        {
+            StatusText = "Switch the overlay on first.";
+            return;
+        }
+
+        _services.Overlay.ShowTestCard(_main.SelectedSound?.Entry);
+        StatusText = "A test card is showing on the overlay for a few seconds.";
+    }
 
     /// <summary>Raised when the window needs to re-apply its zoom transform.</summary>
     public event EventHandler? ScaleChanged;
@@ -1042,12 +1171,14 @@ public sealed partial class SettingsViewModel : ObservableObject
         s.Notifications = new NotificationSettings();
         s.Accessibility = new AccessibilitySettings();
         s.Advanced = new AdvancedSettings();
+        s.Overlay = new StreamOverlaySettings();
         s.Library = new LibrarySettings { Folders = keepFolders, MainLibraryPath = keepMain };
 
         _services.Settings.Save();
 
         Load();
         _services.Theme.Apply();
+        _services.Overlay.Apply();
         StatusText = "Settings reset. A backup was saved first.";
     }
 

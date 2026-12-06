@@ -275,7 +275,10 @@ public sealed class AudioEngine : IDisposable
             PeakAmplitude = entry.PeakAmplitude
         };
 
-        var handle = new PlaybackHandle(entry.Id, entry.FilePath, entry.DisplayName);
+        var handle = new PlaybackHandle(entry.Id, entry.FilePath, entry.DisplayName)
+        {
+            IsPreview = target == PlayTarget.Monitor
+        };
         var started = false;
 
         if (target.HasFlag(PlayTarget.VirtualMic) && VirtualMicBus.IsRunning)

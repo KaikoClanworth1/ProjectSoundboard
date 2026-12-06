@@ -24,6 +24,12 @@ public sealed class PlaybackHandle
     public string DisplayName { get; }
     public DateTime StartedUtc { get; }
 
+    /// <summary>
+    /// Played through the monitor only, by the editor's preview button. Nobody else hears
+    /// it, so things like the stream overlay leave it out.
+    /// </summary>
+    public bool IsPreview { get; init; }
+
     /// <summary>Raised once every voice has ended.</summary>
     public event EventHandler? Completed;
 

@@ -167,6 +167,16 @@ a gate calibration that listens to your room and sets the threshold for you.
 mute soundboard, toggle passthrough, push-to-talk, volume, show/hide. Conflicts with other
 applications are detected and flagged instead of silently failing.
 
+**OBS "now playing" overlay.** Settings → Stream overlay (OBS) serves a small page on this PC
+only (`http://127.0.0.1:7591/` by default). Add it to OBS as a Browser source (1000 × 340 works
+well; it scales to any size) and whatever the soundboard plays drops in as a card with the
+sound's artwork, its name, elapsed/total time, a visualiser and a progress bar, then slides
+away a few seconds after it ends. The look follows 6K Labs' Amuse "Compact" widget, colours
+are picked from the artwork, and sounds without artwork get their letter or emoji tile.
+"Artist - Title" names are split over two lines; otherwise the second line is the group.
+Each source can override the look in its URL, e.g. `?theme=light&cover=vinyl&magic=0&tint=ff4081`
+(`viz`, `glow`, `blur`, `keep` and `hide` too). Editor previews stay off the overlay.
+
 **Drag & drop import.** Drop files or whole folders and choose: copy into your main sound
 library (recommended), or index them where they are. Per-file conflict resolution
 (replace / keep both / skip, with apply-to-all) and a remember-my-choice option.

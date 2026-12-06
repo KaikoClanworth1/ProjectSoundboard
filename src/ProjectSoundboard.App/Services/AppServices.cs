@@ -33,6 +33,7 @@ public sealed class AppServices : IDisposable
     public HotkeyService Hotkeys { get; }
     public ImageCacheService Images { get; }
     public UpdateService Updates { get; }
+    public StreamOverlayServer Overlay { get; }
 
     private AppServices()
     {
@@ -58,6 +59,10 @@ public sealed class AppServices : IDisposable
         Theme = new ThemeService(Settings);
         Hotkeys = new HotkeyService(Settings);
         Updates = new UpdateService(Settings);
+
+        // Only listens if the user switched it on; Apply is a no-op otherwise.
+        Overlay = new StreamOverlayServer(Settings, Library, Engine);
+        Overlay.Apply();
 
         // If we just came back from an update, the staged copy has served its purpose.
         UpdateService.CleanUpStaging();
@@ -103,6 +108,7 @@ public sealed class AppServices : IDisposable
                             $"start minimised {general.StartMinimized}");
             text.AppendLine($"Hotkeys       : {Settings.Settings.Hotkeys.Count} bound, " +
                             $"{Hotkeys.Conflicts.Count} in conflict, {Hotkeys.Disabled.Count} switched off");
+            text.AppendLine($"OBS overlay   : {(Overlay.IsRunning ? Overlay.Url : Settings.Settings.Overlay.Enabled ? $"not running ({Overlay.LastError})" : "switched off")}");
 
             if (Engine.VirtualMicBus.LastError is { } e1) text.AppendLine($"Virtual mic error : {e1}");
             if (Engine.MonitorBus.LastError is { } e2) text.AppendLine($"Monitor error     : {e2}");
@@ -151,6 +157,7 @@ public sealed class AppServices : IDisposable
         });
 
         // Named and timed. When shutting down overruns, which device it was is the question.
+        Step("stream overlay", () => Overlay.Dispose());
         Step("hotkeys", () => Hotkeys.Dispose());
         Step("microphone", () => Microphone.Dispose());
         Step("audio outputs", () => Engine.Dispose());

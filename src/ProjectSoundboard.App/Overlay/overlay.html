@@ -1,0 +1,869 @@
+<!DOCTYPE html>
+<!--
+  Project Soundboard — "now playing" overlay for OBS.
+
+  Served by StreamOverlayServer at http://127.0.0.1:<port>/ and added to OBS as a Browser
+  source. It asks the app what is playing a few times a second and shows the sound's artwork
+  and name as a card. The design follows 6K Labs' Amuse "Compact" widget: artwork on the
+  left, the name in one panel, times and a visualiser in another, a progress bar underneath,
+  and every colour picked out of the artwork.
+
+  Any setting can be overridden per source with the address, so two OBS scenes can show two
+  different looks:  ?theme=light  ?cover=vinyl|square|none  ?magic=0  ?tint=ff4081
+                    ?glow=0  ?blur=1  ?viz=0  ?keep=1  ?hide=5
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,height=device-height,initial-scale=1">
+<title>Project Soundboard — Now Playing</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap">
+<style>
+  :root {
+    --panel: #181818;
+    --text: #ffffff;
+    --accent: #1DB954;
+    --track: #181818;
+    --dot: #ffffff;
+    --radius: .5rem;
+  }
+
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent !important;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    font-family: Poppins, "Poppins Fallback", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  #stage {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  #fit {
+    transform-origin: center;
+    perspective: 900px;
+  }
+
+  /* ---- the card and its entrance / exit -------------------------------------------- */
+
+  #card {
+    width: 405px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    color: var(--text);
+
+    /* Waiting to come in: small, above, blurred and invisible. */
+    opacity: 0;
+    transform: translateY(-20%) scale(.5);
+    filter: blur(.5rem);
+    will-change: transform, opacity, filter;
+  }
+
+  body.no-cover #card { width: 284px; }
+
+  #card.reset { transition: none !important; }
+
+  #card.shown {
+    opacity: 1;
+    transform: none;
+    filter: blur(0);
+    /* An overshooting curve stands in for the original's springy drop-in. */
+    transition: transform 1.25s cubic-bezier(.28, 1.55, .5, 1),
+                opacity .8s ease-in-out,
+                filter .9s ease-in-out;
+  }
+
+  #card.leaving {
+    opacity: 0;
+    transform: translateY(30%) scale(.8);
+    filter: blur(.5rem);
+    transition: transform 1.2s cubic-bezier(.4, 1.4, .55, 1),
+                opacity .8s ease-in-out,
+                filter .8s ease-in-out;
+  }
+
+  .row {
+    display: flex;
+    gap: 8px;
+    width: 100%;
+    height: 112px;
+  }
+
+  /* ---- artwork ---------------------------------------------------------------------- */
+
+  .cover {
+    position: relative;
+    flex: none;
+    width: 112px;
+    height: 112px;
+  }
+
+  body.no-cover .cover { display: none; }
+
+  .spin {
+    position: relative;
+    width: 100%;
+    height: 100%;
+  }
+
+  body.vinyl .spin { animation: spin 8.5s linear infinite; animation-play-state: paused; }
+  body.vinyl.playing .spin { animation-play-state: running; }
+
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .art, .glow {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    border-radius: var(--radius);
+    transition: border-radius .5s ease-in-out;
+  }
+
+  .art { z-index: 2; }
+
+  body.vinyl .art, body.vinyl .glow { border-radius: 56px; }
+
+  body.vinyl .art {
+    -webkit-mask-image: radial-gradient(circle at center, transparent 5.5%, black 5.5%);
+    mask-image: radial-gradient(circle at center, transparent 5.5%, black 5.5%);
+  }
+
+  .glow {
+    z-index: 1;
+    opacity: 0;
+    filter: blur(12px) brightness(1.5);
+    transition: opacity 1s ease-in-out, border-radius .5s ease-in-out;
+  }
+
+  body.cover-glow .glow { opacity: 1; }
+
+  .layer {
+    position: absolute;
+    inset: 0;
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+    opacity: 0;
+    transition: opacity .5s ease-in-out;
+  }
+
+  .layer.in { opacity: 1; }
+
+  .hole {
+    position: absolute;
+    z-index: 3;
+    left: 40%;
+    top: 40%;
+    width: 20%;
+    height: 20%;
+    border-radius: 9999px;
+    background: var(--dot);
+    transform: scale(0);
+    transition: transform .25s ease-in, background-color .3s;
+  }
+
+  body.vinyl .hole {
+    transform: scale(1);
+    transition: transform .45s cubic-bezier(.3, 1.6, .5, 1), background-color .3s;
+  }
+
+  /* ---- the two panels ---------------------------------------------------------------- */
+
+  .col {
+    position: relative;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .panel {
+    position: relative;
+    overflow: hidden;
+    border-radius: var(--radius);
+    background-color: var(--panel);
+    color: var(--text);
+    transition: background-color .3s, color .3s;
+  }
+
+  .info {
+    flex: none;
+    height: 62px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 4px 12px;
+  }
+
+  .title, .artist {
+    position: relative;
+    z-index: 2;
+    margin: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .title {
+    margin-top: 2px;
+    font-size: 18px;
+    line-height: 28px;
+    font-weight: 700;
+  }
+
+  .title span { display: inline-block; position: relative; }
+
+  .title.scroll span {
+    animation-name: move;
+    animation-timing-function: linear;
+    animation-iteration-count: infinite;
+    animation-direction: alternate;
+  }
+
+  @keyframes move {
+    0%, 25% { transform: translate(0); left: 0%; }
+    75%, to { transform: translate(-100%); left: 100%; }
+  }
+
+  .artist {
+    margin-bottom: 4px;
+    font-size: 14px;
+    line-height: 20px;
+    text-overflow: ellipsis;
+  }
+
+  body.cover-blur .title, body.cover-blur .artist { color: #fff; }
+
+  .blurbg {
+    position: absolute;
+    left: -50%;
+    top: -50%;
+    width: 200%;
+    height: 200%;
+    background-position: center;
+    background-size: cover;
+    opacity: 0;
+    filter: blur(15px) brightness(80%) saturate(120%);
+    transition: all .3s;
+  }
+
+  body.cover-blur .blurbg { opacity: 1; }
+  body.cover-blur.dark:not(.magic) .blurbg { filter: blur(15px) brightness(35%); }
+
+  .controls {
+    flex: none;
+    height: 42px;
+    display: flex;
+    align-items: center;
+    justify-content: space-evenly;
+  }
+
+  .time {
+    width: 40px;
+    margin: 0;
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .time.end { display: flex; justify-content: flex-end; }
+
+  /* ---- visualiser: nineteen little pills ------------------------------------------- */
+
+  .viz {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 8px;
+    transition: opacity .5s;
+  }
+
+  body.no-viz .viz { opacity: 0; }
+
+  .bar {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .bar i {
+    display: block;
+    width: 4px;
+    height: 4px;
+    background-color: var(--accent);
+    transition: transform 1s, background-color .3s;
+  }
+
+  .bar i:first-child { border-radius: 9999px 9999px 0 0; }
+  .bar i:last-child { border-radius: 0 0 9999px 9999px; }
+
+  /* ---- progress -------------------------------------------------------------------- */
+
+  .playbar {
+    position: relative;
+    z-index: 50;
+    width: 100%;
+    height: 8px;
+    border-radius: 9999px;
+    background-color: var(--track);
+    transition: background-color .3s;
+  }
+
+  .playbar .active {
+    width: 0;
+    min-width: 9px;
+    height: 100%;
+    border-radius: 9999px;
+    background-color: var(--accent);
+    transition: background-color .3s;
+  }
+</style>
+</head>
+<body class="dark magic cover-glow">
+<div id="stage">
+  <div id="fit">
+    <div id="card">
+      <div class="row">
+        <div class="cover">
+          <div class="spin">
+            <div class="art" id="art"></div>
+            <div class="glow" id="glow"></div>
+            <div class="hole"></div>
+          </div>
+        </div>
+        <div class="col">
+          <div class="panel info">
+            <p class="title" id="title"><span id="titleText"></span></p>
+            <p class="artist" id="artist"></p>
+            <div class="blurbg" id="blurbg"></div>
+          </div>
+          <div class="panel controls">
+            <p class="time" id="now">00:00</p>
+            <div class="viz" id="viz"></div>
+            <p class="time end" id="length">00:00</p>
+          </div>
+        </div>
+      </div>
+      <div class="playbar"><div class="active" id="progress"></div></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = id => document.getElementById(id);
+  const card = $("card");
+  const params = new URLSearchParams(location.search);
+
+  const POLL_MS = 250;
+
+  /** What the original falls back to before any artwork has been read. */
+  const DEFAULT_COLORS = {
+    vibrant: "#FFFFFF", darkVibrant: "#535353", lightVibrant: "#FFFFFF",
+    muted: "#535353", darkMuted: "#535353", lightMuted: "#B3B3B3"
+  };
+
+  let settings = null;
+  let colors = DEFAULT_COLORS;
+  let visible = false;
+  let shownSig = null;       // the track currently drawn
+  let loadingSig = null;     // the track whose artwork is loading
+  let idleSince = null;      // when the last sound stopped
+  let playing = false;
+  let currentCover = null;   // URL or data: URL of the artwork on screen
+  let leaveTimer = 0;
+
+  /** Where playback was at a known moment; the frame loop runs the clock on from there. */
+  const anchor = { pos: 0, dur: 0, playing: false, at: performance.now() };
+
+  // ------------------------------------------------------------------------------------
+  // Settings, from the app and then from the address
+  // ------------------------------------------------------------------------------------
+
+  function withOverrides(s) {
+    const o = Object.assign({}, s);
+    const get = k => params.get(k);
+    const flag = (key, prop) => {
+      const v = get(key);
+      if (v !== null) o[prop] = !/^(0|false|off|no)$/i.test(v);
+    };
+
+    if (get("theme")) o.theme = get("theme").toLowerCase();
+    if (get("cover")) o.cover = get("cover").toLowerCase();
+    if (get("tint")) o.tintColor = get("tint").startsWith("#") ? get("tint") : "#" + get("tint");
+    if (get("hide") !== null && !isNaN(+get("hide"))) o.hideDelaySeconds = +get("hide");
+
+    flag("magic", "magicColors");
+    flag("glow", "coverGlow");
+    flag("blur", "coverBlur");
+    flag("viz", "showVisualizer");
+    flag("keep", "keepLastSound");
+    return o;
+  }
+
+  function applySettings() {
+    const b = document.body.classList;
+    const wasNoCover = b.contains("no-cover");
+
+    b.toggle("dark", settings.theme !== "light");
+    b.toggle("light", settings.theme === "light");
+    b.toggle("magic", !!settings.magicColors);
+    b.toggle("cover-glow", !!settings.coverGlow);
+    b.toggle("cover-blur", !!settings.coverBlur);
+    b.toggle("no-viz", !settings.showVisualizer);
+    b.toggle("vinyl", settings.cover === "vinyl");
+    b.toggle("no-cover", settings.cover === "none");
+
+    applyColors();
+    if (wasNoCover !== b.contains("no-cover")) fit();
+  }
+
+  function applyColors() {
+    const root = document.documentElement.style;
+    const light = settings && settings.theme === "light";
+
+    if (!settings || settings.magicColors) {
+      root.setProperty("--panel", colors.darkMuted);
+      root.setProperty("--text", colors.lightVibrant);
+      root.setProperty("--accent", colors.vibrant);
+      root.setProperty("--track", colors.darkVibrant);
+    } else {
+      root.setProperty("--panel", light ? "#ffffff" : "#181818");
+      root.setProperty("--text", light ? "#000000" : "#ffffff");
+      root.setProperty("--accent", settings.tintColor || "#1DB954");
+      root.setProperty("--track", light ? "#ffffff" : "#181818");
+    }
+
+    root.setProperty("--dot", colors.vibrant);
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Talking to the app
+  // ------------------------------------------------------------------------------------
+
+  async function poll() {
+    let state = null;
+
+    try {
+      const response = await fetch("/api/state", { cache: "no-store" });
+      if (response.ok) state = await response.json();
+    } catch {
+      // The app is closed or restarting. Treat it as silence, and keep asking.
+    }
+
+    try { update(state); } catch (e) { console.error(e); }
+    setTimeout(poll, POLL_MS);
+  }
+
+  function update(state) {
+    if (state && state.settings) {
+      settings = withOverrides(state.settings);
+      applySettings();
+    }
+
+    if (!settings) return;
+
+    const track = state ? state.track : null;
+    const now = performance.now();
+
+    if (track) {
+      idleSince = null;
+      playing = !!track.playing;
+      document.body.classList.toggle("playing", playing);
+
+      anchorTo(track.position, track.duration, playing, now);
+
+      const sig = signature(track);
+      if (sig !== shownSig && sig !== loadingSig) setTrack(track, sig);
+      else if (sig === shownSig) show();
+      return;
+    }
+
+    // Nothing playing.
+    playing = false;
+    document.body.classList.remove("playing");
+    anchorTo(predicted(now), anchor.dur, false, now);
+    loadingSig = null;
+
+    if (!visible || settings.keepLastSound) return;
+
+    if (idleSince === null) idleSince = now;
+    if (now - idleSince >= Math.max(0, settings.hideDelaySeconds) * 1000) hide();
+  }
+
+  function signature(t) {
+    return [t.key, t.title, t.subtitle, t.art, t.emoji, t.color].join("\u0001");
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Drawing a track
+  // ------------------------------------------------------------------------------------
+
+  async function setTrack(track, sig) {
+    loadingSig = sig;
+
+    let image = null;
+    if (track.art) image = await loadImage(track.art);
+    if (!image) image = await loadImage(await tileFor(track));
+
+    // Something newer arrived while this was loading.
+    if (loadingSig !== sig) return;
+    loadingSig = null;
+    shownSig = sig;
+
+    $("titleText").textContent = track.title || "";
+    $("artist").textContent = track.subtitle || "";
+    setCover(image ? image.src : null);
+
+    colors = (image && palette(image)) || DEFAULT_COLORS;
+    applyColors();
+
+    show();
+    requestAnimationFrame(marquee);
+  }
+
+  function loadImage(src) {
+    return new Promise(resolve => {
+      const img = new Image();
+      const timer = setTimeout(() => resolve(null), 4000);
+      img.onload = () => { clearTimeout(timer); resolve(img); };
+      img.onerror = () => { clearTimeout(timer); resolve(null); };
+      img.src = src;
+    });
+  }
+
+  /** Cross-fade the artwork, its glow and the blurred backdrop to a new picture. */
+  function setCover(src) {
+    if (src === currentCover) return;
+    currentCover = src;
+
+    for (const host of [$("art"), $("glow")]) {
+      const layer = document.createElement("div");
+      layer.className = "layer";
+      if (src) layer.style.backgroundImage = `url("${src}")`;
+      host.appendChild(layer);
+
+      requestAnimationFrame(() => requestAnimationFrame(() => layer.classList.add("in")));
+
+      // Once the new one is in, the old ones underneath can go.
+      setTimeout(() => {
+        while (host.firstChild && host.firstChild !== layer) host.removeChild(host.firstChild);
+      }, 800);
+    }
+
+    $("blurbg").style.backgroundImage = src ? `url("${src}")` : "none";
+  }
+
+  /**
+   * Artwork for a sound that has none: the same coloured letter tile the app draws, or its
+   * emoji when it has one.
+   */
+  async function tileFor(track) {
+    try { await document.fonts.load('700 128px Poppins'); } catch { /* fall back */ }
+
+    const size = 256;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = size;
+    const g = canvas.getContext("2d");
+
+    g.fillStyle = track.color || "#6C8CFF";
+    g.fillRect(0, 0, size, size);
+
+    const shade = g.createLinearGradient(0, 0, size, size);
+    shade.addColorStop(0, "rgba(255,255,255,0.16)");
+    shade.addColorStop(1, "rgba(0,0,0,0.16)");
+    g.fillStyle = shade;
+    g.fillRect(0, 0, size, size);
+
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+
+    if (track.emoji) {
+      g.font = '136px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+      g.fillText(track.emoji, size / 2, size / 2 + 8);
+    } else {
+      g.fillStyle = "#ffffff";
+      g.font = '700 128px Poppins, "Segoe UI", sans-serif';
+      g.fillText(track.initial || "?", size / 2, size / 2 + 10);
+    }
+
+    return canvas.toDataURL("image/png");
+  }
+
+  /** Scroll a title that does not fit, back and forth, the way the original does. */
+  function marquee() {
+    const title = $("title");
+    const span = $("titleText");
+
+    title.classList.remove("scroll");
+    span.style.animationDuration = "";
+
+    if (span.offsetWidth > title.clientWidth + 1) {
+      span.style.animationDuration = `${Math.max(4, span.offsetWidth / 50)}s`;
+      title.classList.add("scroll");
+    }
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Colours from the artwork — a small take on node-vibrant, which the original uses
+  // ------------------------------------------------------------------------------------
+
+  function palette(img) {
+    const size = 64;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = size;
+    const g = canvas.getContext("2d", { willReadFrequently: true });
+
+    let data;
+    try {
+      g.drawImage(img, 0, 0, size, size);
+      data = g.getImageData(0, 0, size, size).data;
+    } catch {
+      return null;
+    }
+
+    // Bucket into 4096 colours, averaging what falls in each.
+    const bins = new Map();
+    let total = 0;
+
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i], gr = data[i + 1], b = data[i + 2], a = data[i + 3];
+      if (a < 125 || (r > 250 && gr > 250 && b > 250)) continue;
+
+      const key = ((r >> 4) << 8) | ((gr >> 4) << 4) | (b >> 4);
+      let bin = bins.get(key);
+      if (!bin) bins.set(key, bin = { r: 0, g: 0, b: 0, n: 0 });
+      bin.r += r; bin.g += gr; bin.b += b; bin.n++;
+      total++;
+    }
+
+    let swatches = [...bins.values()].map(bin => {
+      const r = bin.r / bin.n, gr = bin.g / bin.n, b = bin.b / bin.n;
+      const [h, s, l] = rgbToHsl(r, gr, b);
+      return { r, g: gr, b, h, s, l, pop: bin.n };
+    });
+
+    // A handful of stray pixels should not decide the colour of the whole card.
+    const floor = Math.max(2, total * 0.0025);
+    const common = swatches.filter(s => s.pop >= floor);
+    if (common.length >= 3) swatches = common;
+    if (!swatches.length) return null;
+
+    const maxPop = Math.max(...swatches.map(s => s.pop));
+    const used = new Set();
+
+    const pick = (targetL, minL, maxL, targetS, minS, maxS) => {
+      let best = null, bestValue = -1;
+      for (const sw of swatches) {
+        if (used.has(sw) || sw.s < minS || sw.s > maxS || sw.l < minL || sw.l > maxL) continue;
+        const value = ((1 - Math.abs(sw.s - targetS)) * 3 +
+                       (1 - Math.abs(sw.l - targetL)) * 6.5 +
+                       (sw.pop / maxPop) * 0.5) / 10;
+        if (value > bestValue) { bestValue = value; best = sw; }
+      }
+      if (best) used.add(best);
+      return best;
+    };
+
+    const p = {
+      vibrant:      pick(0.50, 0.30, 0.70, 1.0, 0.35, 1.0),
+      lightVibrant: pick(0.74, 0.55, 1.00, 1.0, 0.35, 1.0),
+      darkVibrant:  pick(0.26, 0.00, 0.45, 1.0, 0.35, 1.0),
+      muted:        pick(0.50, 0.30, 0.70, 0.3, 0.00, 0.4),
+      lightMuted:   pick(0.74, 0.55, 1.00, 0.3, 0.00, 0.4),
+      darkMuted:    pick(0.26, 0.00, 0.45, 0.3, 0.00, 0.4)
+    };
+
+    // Fill the gaps the same way node-vibrant does.
+    const relight = (sw, l) => sw && { h: sw.h, s: sw.s, l };
+
+    if (!p.vibrant && !p.darkVibrant && !p.lightVibrant) {
+      if (p.darkMuted) p.darkVibrant = relight(p.darkMuted, 0.26);
+      if (p.lightMuted) p.lightVibrant = relight(p.lightMuted, 0.74);
+    }
+    if (!p.vibrant && p.darkVibrant) p.vibrant = relight(p.darkVibrant, 0.5);
+    else if (!p.vibrant && p.lightVibrant) p.vibrant = relight(p.lightVibrant, 0.5);
+    if (!p.darkVibrant && p.vibrant) p.darkVibrant = relight(p.vibrant, 0.26);
+    if (!p.lightVibrant && p.vibrant) p.lightVibrant = relight(p.vibrant, 0.74);
+    if (!p.muted && p.vibrant) p.muted = relight(p.vibrant, 0.3);
+    if (!p.darkMuted && p.darkVibrant) p.darkMuted = relight(p.darkVibrant, 0.3);
+    if (!p.lightMuted && p.lightVibrant) p.lightMuted = relight(p.lightVibrant, 0.3);
+
+    const out = {};
+    for (const key of Object.keys(DEFAULT_COLORS)) {
+      const sw = p[key];
+      out[key] = sw ? hslToHex(sw.h, sw.s, sw.l) : DEFAULT_COLORS[key];
+    }
+    return out;
+  }
+
+  function rgbToHsl(r, g, b) {
+    r /= 255; g /= 255; b /= 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b);
+    const l = (max + min) / 2;
+    if (max === min) return [0, 0, l];
+
+    const d = max - min;
+    const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    let h;
+    if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    return [h / 6, s, l];
+  }
+
+  function hslToHex(h, s, l) {
+    const hue = t => {
+      if (t < 0) t += 1;
+      if (t > 1) t -= 1;
+      if (t < 1 / 6) return p + (q - p) * 6 * t;
+      if (t < 1 / 2) return q;
+      if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+      return p;
+    };
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    const [r, g, b] = s === 0 ? [l, l, l] : [hue(h + 1 / 3), hue(h), hue(h - 1 / 3)];
+    const hex = v => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, "0");
+    return `#${hex(r)}${hex(g)}${hex(b)}`;
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Showing and hiding
+  // ------------------------------------------------------------------------------------
+
+  function show() {
+    if (visible) return;
+    visible = true;
+    clearTimeout(leaveTimer);
+
+    card.classList.remove("shown", "leaving");
+    card.classList.add("reset");
+    void card.offsetWidth;            // commit the starting position before animating
+    card.classList.remove("reset");
+    card.classList.add("shown");
+  }
+
+  function hide() {
+    if (!visible) return;
+    visible = false;
+    idleSince = null;
+
+    card.classList.remove("shown");
+    card.classList.add("leaving");
+
+    // Forget what was drawn, so the same sound played again comes in fresh.
+    leaveTimer = setTimeout(() => { if (!visible) shownSig = null; }, 1300);
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Progress, times and the visualiser
+  // ------------------------------------------------------------------------------------
+
+  function predicted(now) {
+    let pos = anchor.pos + (anchor.playing ? (now - anchor.at) / 1000 : 0);
+    if (anchor.dur > 0) pos = Math.min(pos, anchor.dur);
+    return pos;
+  }
+
+  function anchorTo(pos, dur, isPlaying, now) {
+    // Small disagreements are just the request's own delay; following them would make the
+    // bar twitch. Anything bigger is a real jump — a seek, a restart, a loop.
+    const drift = Math.abs(predicted(now) - pos);
+    const keepClock = isPlaying && anchor.playing && anchor.dur === dur && drift < 0.35;
+
+    if (!keepClock) {
+      anchor.pos = pos;
+      anchor.at = now;
+    }
+    anchor.dur = dur;
+    anchor.playing = isPlaying;
+  }
+
+  function clock(seconds) {
+    const total = Math.max(0, Math.floor(seconds));
+    const h = Math.floor(total / 3600), m = Math.floor(total / 60) % 60, s = total % 60;
+    const two = v => (v < 10 ? "0" : "") + v;
+    return `${h > 0 ? h + ":" : ""}${two(m)}:${two(s)}`;
+  }
+
+  const progressEl = $("progress"), nowEl = $("now"), lengthEl = $("length");
+  let lastNow = "", lastLength = "";
+
+  function frame() {
+    const pos = predicted(performance.now());
+    const pct = anchor.dur > 0 ? (pos / anchor.dur) * 100 : 0;
+    progressEl.style.width = Math.min(pct, 100) + "%";
+
+    const nowText = clock(pos), lengthText = clock(anchor.dur);
+    if (nowText !== lastNow) nowEl.textContent = lastNow = nowText;
+    if (lengthText !== lastLength) lengthEl.textContent = lastLength = lengthText;
+
+    requestAnimationFrame(frame);
+  }
+
+  const SHAPE = [.7, .8, .9, 1, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.5, 1.4, 1.3, 1.2, 1.1, 1, .9, .8, .7];
+  const bars = SHAPE.map(() => {
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    bar.innerHTML = "<i></i><i></i><i></i>";
+    $("viz").appendChild(bar);
+    return bar.children;
+  });
+
+  function setBar(parts, multiplier) {
+    const s = 0.5 * multiplier * 3;
+    parts[0].style.transform = `translateY(calc(-${s * 50}% + 3px))`;
+    parts[1].style.transform = `scale(1, ${s})`;
+    parts[2].style.transform = `translateY(calc(${s * 50}% - 3px))`;
+  }
+
+  function dance() {
+    bars.forEach((parts, i) => setBar(parts, playing ? SHAPE[i] * Math.random() * 2 : 0.3));
+  }
+
+  // ------------------------------------------------------------------------------------
+  // Fill whatever size the Browser source is, keeping 5% clear around the edge
+  // ------------------------------------------------------------------------------------
+
+  function fit() {
+    const width = window.innerWidth, height = window.innerHeight;
+    const padX = width * 0.05, padY = height * 0.05;
+    const scale = Math.min((width - padX * 2) / card.offsetWidth, (height - padY * 2) / card.offsetHeight);
+    $("fit").style.transform = `scale(${scale > 0 && isFinite(scale) ? scale : 1})`;
+  }
+
+  window.addEventListener("resize", fit);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { fit(); marquee(); });
+
+  dance();
+  setInterval(dance, 700);
+  fit();
+  requestAnimationFrame(frame);
+  poll();
+})();
+</script>
+</body>
+</html>

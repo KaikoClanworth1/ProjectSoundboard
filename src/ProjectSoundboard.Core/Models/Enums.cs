@@ -60,6 +60,21 @@ public enum PlaybackMode
     Restart
 }
 
+/// <summary>Colour scheme of the OBS overlay card when artwork colours are not used.</summary>
+public enum OverlayTheme
+{
+    Dark,
+    Light
+}
+
+/// <summary>How the OBS overlay shows a sound's artwork.</summary>
+public enum OverlayCover
+{
+    Square,
+    Vinyl,
+    None
+}
+
 public enum ColorBlindMode
 {
     None,

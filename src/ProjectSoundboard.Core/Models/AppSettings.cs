@@ -25,6 +25,9 @@ public sealed class AppSettings
     public AccessibilitySettings Accessibility { get; set; } = new();
     public AdvancedSettings Advanced { get; set; } = new();
 
+    /// <summary>The "now playing" card for OBS — see <see cref="StreamOverlaySettings"/>.</summary>
+    public StreamOverlaySettings Overlay { get; set; } = new();
+
     public List<HotkeyBinding> Hotkeys { get; set; } = new();
 
     /// <summary>Named routing setups — see <see cref="DevicePreset"/>.</summary>
@@ -257,6 +260,49 @@ public sealed class AccessibilitySettings
     public bool KeyboardNavigationHints { get; set; } = true;
     public ColorBlindMode ColorBlindMode { get; set; } = ColorBlindMode.None;
     public bool AlwaysShowFocusOutline { get; set; }
+}
+
+/// <summary>
+/// A small web page, served on this machine only, that OBS adds as a Browser source. It
+/// shows the artwork and name of whatever the soundboard is playing as a "now playing" card.
+/// The look follows 6K Labs' Amuse "Compact" widget.
+/// </summary>
+public sealed class StreamOverlaySettings
+{
+    /// <summary>Off until asked for: nothing listens on a port unless the user wants it to.</summary>
+    public bool Enabled { get; set; }
+
+    public int Port { get; set; } = 7591;
+
+    public OverlayTheme Theme { get; set; } = OverlayTheme.Dark;
+
+    public OverlayCover Cover { get; set; } = OverlayCover.Square;
+
+    /// <summary>Colour the card from the artwork, instead of plain dark/light with <see cref="TintColor"/>.</summary>
+    public bool MagicColors { get; set; } = true;
+
+    /// <summary>Progress and visualiser colour when <see cref="MagicColors"/> is off.</summary>
+    public string TintColor { get; set; } = "#1DB954";
+
+    /// <summary>A soft, blurred copy of the artwork glowing behind it.</summary>
+    public bool CoverGlow { get; set; } = true;
+
+    /// <summary>The artwork, blurred, behind the name.</summary>
+    public bool CoverBlur { get; set; }
+
+    public bool ShowVisualizer { get; set; } = true;
+
+    /// <summary>Show "Artist - Title" names as a title with the artist underneath.</summary>
+    public bool SplitArtistTitle { get; set; } = true;
+
+    /// <summary>Include the editor's preview button, which only you can hear.</summary>
+    public bool ShowPreviews { get; set; }
+
+    /// <summary>Leave the last sound on screen instead of hiding the card when nothing plays.</summary>
+    public bool KeepLastSound { get; set; }
+
+    /// <summary>How long the card stays up after a sound ends.</summary>
+    public int HideDelaySeconds { get; set; } = 3;
 }
 
 public sealed class AdvancedSettings

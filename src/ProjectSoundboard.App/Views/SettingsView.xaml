@@ -73,6 +73,9 @@
                     <RadioButton Style="{StaticResource CategoryButton}" Content="Accessibility"
                                  IsChecked="{Binding Section, Converter={StaticResource EnumToBool},
                                              ConverterParameter=Accessibility, Mode=TwoWay}"/>
+                    <RadioButton Style="{StaticResource CategoryButton}" Content="Stream overlay (OBS)"
+                                 IsChecked="{Binding Section, Converter={StaticResource EnumToBool},
+                                             ConverterParameter=StreamOverlay, Mode=TwoWay}"/>
                     <RadioButton Style="{StaticResource CategoryButton}" Content="Backup &amp; restore"
                                  IsChecked="{Binding Section, Converter={StaticResource EnumToBool},
                                              ConverterParameter=Backup, Mode=TwoWay}"/>
@@ -839,6 +842,155 @@
                                             Style="{StaticResource GhostButton}"
                                             Command="{Binding ImportDisplayNamesCommand}"/>
                                 </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- ================================================== -->
+                    <!-- Stream overlay (OBS)                                -->
+                    <!-- ================================================== -->
+                    <StackPanel Visibility="{Binding Section, Converter={StaticResource EqualsToVisibility},
+                                             ConverterParameter=StreamOverlay}">
+                        <TextBlock Text="Stream overlay (OBS)" Style="{StaticResource PageTitle}"/>
+
+                        <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <StackPanel Style="{StaticResource SettingRow}">
+                                    <ToggleButton Style="{StaticResource Switch}" IsChecked="{Binding OverlayEnabled}"
+                                                  AutomationProperties.Name="Show what is playing in OBS"/>
+                                    <StackPanel Margin="9,0,0,0">
+                                        <TextBlock Text="Show what is playing in OBS" FontWeight="SemiBold"/>
+                                        <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" MaxWidth="620"
+                                                   Text="A &quot;now playing&quot; card with the sound's artwork and name, for an OBS Browser source. It is served from this PC only — nothing is reachable from the network."/>
+                                    </StackPanel>
+                                </StackPanel>
+
+                                <TextBlock Text="Browser source URL" Style="{StaticResource FieldLabel}"/>
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBox Text="{Binding OverlayUrl, Mode=OneWay}" IsReadOnly="True" Width="300"
+                                             FontFamily="Consolas" AutomationProperties.Name="Overlay address"/>
+                                    <Button Content="Copy" Margin="8,0,0,0" Command="{Binding CopyOverlayUrlCommand}"/>
+                                    <Button Content="Open in browser" Margin="8,0,0,0"
+                                            Style="{StaticResource GhostButton}"
+                                            Command="{Binding OpenOverlayInBrowserCommand}"/>
+                                </StackPanel>
+                                <TextBlock Text="{Binding OverlayStatusText}" Style="{StaticResource SecondaryText}"
+                                           TextWrapping="Wrap" Margin="0,8,0,0"/>
+
+                                <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                                    <StackPanel>
+                                        <TextBlock Text="Port" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox Text="{Binding OverlayPort, UpdateSourceTrigger=LostFocus}" Width="100"
+                                                 HorizontalAlignment="Left" AutomationProperties.Name="Overlay port"/>
+                                    </StackPanel>
+                                    <Button Content="Show a test card" Margin="16,0,0,0" VerticalAlignment="Bottom"
+                                            Command="{Binding ShowOverlayTestCardCommand}"
+                                            ToolTip="Puts the selected sound (or a random one) on the overlay for a few seconds, without playing it"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Look" Style="{StaticResource SectionTitle}"/>
+
+                                <StackPanel Orientation="Horizontal">
+                                    <StackPanel>
+                                        <TextBlock Text="Theme" Style="{StaticResource FieldLabel}"/>
+                                        <ComboBox ItemsSource="{Binding OverlayThemes}" SelectedItem="{Binding OverlayTheme}"
+                                                  Width="160" HorizontalAlignment="Left"/>
+                                    </StackPanel>
+                                    <StackPanel Margin="16,0,0,0">
+                                        <TextBlock Text="Artwork" Style="{StaticResource FieldLabel}"/>
+                                        <ComboBox ItemsSource="{Binding OverlayCovers}" SelectedItem="{Binding OverlayCover}"
+                                                  Width="160" HorizontalAlignment="Left"/>
+                                    </StackPanel>
+                                </StackPanel>
+
+                                <StackPanel Style="{StaticResource SettingRow}" Margin="0,18,0,14">
+                                    <ToggleButton Style="{StaticResource Switch}" IsChecked="{Binding OverlayMagicColors}"/>
+                                    <StackPanel Margin="9,0,0,0">
+                                        <TextBlock Text="Colours from the artwork"/>
+                                        <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" MaxWidth="620"
+                                                   Text="Every sound gets its own colours. Turn off for the plain theme with the colour below."/>
+                                    </StackPanel>
+                                </StackPanel>
+
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,14"
+                                            IsEnabled="{Binding OverlayMagicColors, Converter={StaticResource InverseBool}}">
+                                    <TextBlock Text="Accent colour" VerticalAlignment="Center" Width="100"/>
+                                    <TextBox Text="{Binding OverlayTintColor, UpdateSourceTrigger=LostFocus}" Width="110"
+                                             AutomationProperties.Name="Overlay accent colour hex"/>
+                                    <Border Width="30" Height="30" CornerRadius="8" Margin="8,0,0,0"
+                                            Background="{Binding OverlayTintColor, Converter={StaticResource StringToBrush}}"
+                                            BorderBrush="{DynamicResource BorderBrushStrong}" BorderThickness="1"/>
+                                </StackPanel>
+
+                                <StackPanel Style="{StaticResource SettingRow}">
+                                    <ToggleButton Style="{StaticResource Switch}" IsChecked="{Binding OverlayCoverGlow}"/>
+                                    <TextBlock Text="Glow behind the artwork" Margin="9,0,0,0" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <StackPanel Style="{StaticResource SettingRow}">
+                                    <ToggleButton Style="{StaticResource Switch}" IsChecked="{Binding OverlayCoverBlur}"/>
+                                    <TextBlock Text="Blurred artwork behind the name" Margin="9,0,0,0"
+                                               VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <StackPanel Style="{StaticResource SettingRow}">
+                                    <ToggleButton Style="{StaticResource Switch}" IsChecked="{Binding OverlayShowVisualizer}"/>
+                                    <TextBlock Text="Visualiser" Margin="9,0,0,0" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <StackPanel Style="{StaticResource SettingRow}" Margin="0">
+                                    <ToggleButton Style="{StaticResource Switch}" IsChecked="{Binding OverlaySplitArtistTitle}"/>
+                                    <StackPanel Margin="9,0,0,0">
+                                        <TextBlock Text="Split &quot;Artist - Title&quot; names"/>
+                                        <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" MaxWidth="620"
+                                                   Text="Shows the title large with the artist underneath. Otherwise the second line is the sound's group."/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Behaviour" Style="{StaticResource SectionTitle}"/>
+
+                                <Grid>
+                                    <TextBlock Text="Stay on screen after a sound ends" Style="{StaticResource FieldLabel}"/>
+                                    <TextBlock HorizontalAlignment="Right" Style="{StaticResource MutedText}">
+                                        <Run Text="{Binding OverlayHideDelaySeconds}"/><Run Text=" s"/>
+                                    </TextBlock>
+                                </Grid>
+                                <Slider Minimum="0" Maximum="30" Value="{Binding OverlayHideDelaySeconds}"
+                                        TickFrequency="1" IsSnapToTickEnabled="True" MaxWidth="420"
+                                        HorizontalAlignment="Left"/>
+
+                                <StackPanel Style="{StaticResource SettingRow}" Margin="0,18,0,14">
+                                    <ToggleButton Style="{StaticResource Switch}" IsChecked="{Binding OverlayKeepLastSound}"/>
+                                    <TextBlock Text="Keep the last sound on screen instead of hiding" Margin="9,0,0,0"
+                                               VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <StackPanel Style="{StaticResource SettingRow}" Margin="0">
+                                    <ToggleButton Style="{StaticResource Switch}" IsChecked="{Binding OverlayShowPreviews}"/>
+                                    <StackPanel Margin="9,0,0,0">
+                                        <TextBlock Text="Include previews"/>
+                                        <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" MaxWidth="620"
+                                                   Text="The editor's preview only plays in your headphones, so it is left off the overlay unless you turn this on."/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Adding it to OBS" Style="{StaticResource SectionTitle}"/>
+                                <TextBlock Style="{StaticResource SecondaryText}" TextWrapping="Wrap" MaxWidth="660"
+                                           Text="1.  In OBS, under Sources, click + and choose Browser."/>
+                                <TextBlock Style="{StaticResource SecondaryText}" TextWrapping="Wrap" MaxWidth="660" Margin="0,4,0,0"
+                                           Text="2.  Paste the URL above. Set Width 1000 and Height 340 — the card scales to fit whatever size you give it."/>
+                                <TextBlock Style="{StaticResource SecondaryText}" TextWrapping="Wrap" MaxWidth="660" Margin="0,4,0,0"
+                                           Text="3.  Press &quot;Show a test card&quot; to see it, then drag it into place."/>
+                                <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" MaxWidth="660" Margin="0,10,0,0"
+                                           Text="Different looks per scene: add options to the URL, e.g. ?theme=light&amp;cover=vinyl&amp;magic=0&amp;tint=ff4081&amp;viz=0&amp;keep=1&amp;hide=5"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
