@@ -34,6 +34,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly Dictionary<string, SoundViewModel> _viewModelCache = new(StringComparer.Ordinal);
     private readonly DispatcherTimer _searchDebounce;
     private readonly DispatcherTimer _meterTimer;
+    private readonly DispatcherTimer _audioWatch;
     private readonly Random _random = new();
 
     private CancellationTokenSource? _scanCts;
@@ -80,6 +81,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         services.Engine.PlaybackChanged += OnPlaybackChanged;
         services.Engine.PlaybackFailed += OnPlaybackFailed;
         services.Devices.DevicesChanged += OnDevicesChanged;
+
+        // Once a second, and sooner when something is known to have happened.
+        _audioWatch = new DispatcherTimer { Interval = AudioWatchEvery };
+        _audioWatch.Tick += (_, _) => WatchAudio();
+        _audioWatch.Start();
+
+        services.Supervisor.LookNow += OnAudioLookNow;
 
         RefreshCableBranding();
         BuildTree();
@@ -509,6 +517,93 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         });
     }
 
+    private static readonly TimeSpan AudioWatchEvery = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan AudioWatchSoon = TimeSpan.FromMilliseconds(400);
+
+    /// <summary>
+    /// A device dropped out or Windows changed the list. Comes from an audio or system
+    /// thread, so all it does is bring the next look forward.
+    /// </summary>
+    private void OnAudioLookNow(object? sender, EventArgs e) => Dispatch(() =>
+    {
+        if (_disposed) return;
+
+        _audioWatch.Stop();
+        _audioWatch.Interval = AudioWatchSoon;
+        _audioWatch.Start();
+    });
+
+    /// <summary>
+    /// Check the outputs and the microphone are what the settings ask for, and reopen what
+    /// is not. Whatever is playing is carried across, the same way it is for a preset.
+    /// </summary>
+    private void WatchAudio()
+    {
+        if (_disposed) return;
+
+        if (_audioWatch.Interval != AudioWatchEvery) _audioWatch.Interval = AudioWatchEvery;
+
+        var supervisor = _services.Supervisor;
+        var health = supervisor.Check(() => ReroutePlayback(_services.HealAudio));
+
+        if (health is AudioHealth.Healthy or AudioHealth.Waiting) return;
+
+        Audio.RefreshAfterRecovery();
+        Microphone.RefreshDevices();
+        RefreshCableBranding();
+
+        // Said on the first failure and on recovery. While it keeps failing it is retried
+        // quietly: the same line every few seconds is not information.
+        if (health == AudioHealth.Recovered) StatusMessage = DescribeOutputs();
+        else if (supervisor.Failures == 1) StatusMessage = DescribeOutputs();
+
+        // Shuffle was left with nothing to play on. There is something now.
+        if (health == AudioHealth.Recovered && _shuffleWaitingForOutput && ShuffleEnabled &&
+            _services.Engine.HasRunningOutput && !_services.Engine.IsAnythingPlaying)
+        {
+            AdvanceShuffle();
+        }
+    }
+
+    /// <summary>What the outputs ended up doing, in terms of the devices somebody chose.</summary>
+    private string DescribeOutputs()
+    {
+        var audio = _services.Settings.Settings.Audio;
+        var engine = _services.Engine;
+
+        var parts = new List<string>();
+
+        Describe(engine.MonitorBus, audio.MonitorEnabled, audio.MonitorDeviceId);
+        Describe(engine.VirtualMicBus, audio.VirtualMicEnabled, audio.VirtualMicDeviceId);
+
+        var mic = _services.Microphone;
+        if (_services.Settings.Settings.Microphone.PassthroughEnabled && !mic.IsRunning && mic.LastError is { } micError)
+            parts.Add($"Microphone: {micError}");
+
+        return parts.Count == 0 ? "Audio devices are connected." : string.Join("  ", parts);
+
+        void Describe(OutputBus bus, bool enabled, string? wantedId)
+        {
+            if (!enabled) return;
+
+            if (!bus.IsRunning)
+            {
+                parts.Add($"{bus.Name}: {bus.LastError ?? "no device available."} Trying again…");
+                return;
+            }
+
+            // Running, but on a stand-in because the chosen device is away.
+            if (!string.IsNullOrWhiteSpace(wantedId) && bus.DeviceId != wantedId)
+            {
+                var wanted = _services.Devices.NameOf(wantedId) ?? "The chosen device";
+                parts.Add($"'{wanted}' is not available — playing through '{bus.DeviceName}' until it is back.");
+                return;
+            }
+
+            parts.Add($"{bus.Name} connected to '{bus.DeviceName}'.");
+        }
+    }
+
     private void OnDevicesChanged(object? sender, EventArgs e)
     {
         Dispatch(() =>
@@ -702,6 +797,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 _shuffleHandle = followed;
                 followed.Completed += OnShuffleSoundCompleted;
             }
+            else if (_services.Engine.IsHeldForOutput(followed))
+            {
+                // It has stopped only because there is nothing to play it on, and it is
+                // picked up again when there is. Shuffle keeps hold of it without listening
+                // for it to end — it already has, and taking that for the end of the track
+                // would send shuffle through every sound in the group finding none can play.
+                _shuffleHandle = followed;
+            }
             else if (ShuffleEnabled)
             {
                 AdvanceShuffle();
@@ -769,6 +872,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// cope with the group having changed, sounds having gone missing, and the group being
     /// emptied out from under it.
     /// </summary>
+    /// <summary>Shuffle wanted to play the next sound and had no device to play it on.</summary>
+    private bool _shuffleWaitingForOutput;
+
     private void AdvanceShuffle()
     {
         var pool = Results.Where(r => !r.HasProblem).ToList();
@@ -786,6 +892,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _shuffleScope = scope;
             _shuffleBag.Clear();
         }
+
+        // With no output open, nothing can start — and finding that out one sound at a time
+        // went through the entire group, selected every one of them on the way, and then
+        // switched shuffle off. It waits instead, and carries on when a device is back.
+        if (!_services.Engine.HasRunningOutput)
+        {
+            _shuffleWaitingForOutput = true;
+            StatusMessage = "No audio device is available — shuffle will carry on when one is.";
+            return;
+        }
+
+        _shuffleWaitingForOutput = false;
 
         // Each candidate gets one attempt; a sound that will not start is skipped rather
         // than stalling the whole shuffle.
@@ -1554,6 +1672,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _disposed = true;
 
         _meterTimer.Stop();
+        _audioWatch.Stop();
+        _services.Supervisor.LookNow -= OnAudioLookNow;
         _searchDebounce.Stop();
         _scanCts?.Cancel();
 

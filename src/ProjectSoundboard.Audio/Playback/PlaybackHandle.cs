@@ -59,6 +59,20 @@ public sealed class PlaybackHandle
 
     public double PositionSeconds => ReferenceVoice?.PositionSeconds ?? 0;
 
+    /// <summary>
+    /// How far the sound has really got, for picking it up again somewhere else. A sound
+    /// plays as one copy per output, and when one of those outputs drops out its copy stops
+    /// where it was while the other carries on — so the furthest of them is the one that
+    /// was still being heard, and resuming from any other would jump the song backwards.
+    /// </summary>
+    public double FurthestPositionSeconds
+    {
+        get
+        {
+            lock (_gate) return _voices.Count == 0 ? 0 : _voices.Max(v => v.PositionSeconds);
+        }
+    }
+
     public double LengthSeconds => ReferenceVoice?.LengthSeconds ?? 0;
 
     public double Progress
@@ -106,6 +120,15 @@ public sealed class PlaybackHandle
     public void Stop(int fadeMs = 30)
     {
         foreach (var v in Voices) v.Stop(fadeMs);
+    }
+
+    /// <summary>
+    /// End it now, without waiting to be played out. Stopping is a request the audio thread
+    /// carries out, and on an output that has died there is no audio thread left to do it.
+    /// </summary>
+    public void Abandon()
+    {
+        foreach (var v in Voices) v.Abandon();
     }
 
     public void Restart()

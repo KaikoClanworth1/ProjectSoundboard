@@ -29,6 +29,9 @@ public sealed class AppServices : IDisposable
     public AudioEngine Engine { get; }
     public MicPassthrough Microphone { get; }
 
+    /// <summary>Notices when a device drops out or comes back, and says when to reopen.</summary>
+    public AudioSupervisor Supervisor { get; }
+
     public ThemeService Theme { get; }
     public HotkeyService Hotkeys { get; }
     public ImageCacheService Images { get; }
@@ -55,6 +58,7 @@ public sealed class AppServices : IDisposable
         Devices = new AudioDeviceService();
         Engine = new AudioEngine(Settings, Devices);
         Microphone = new MicPassthrough(Settings, Devices, Engine);
+        Supervisor = new AudioSupervisor(Engine, Microphone, Devices);
 
         Theme = new ThemeService(Settings);
         Hotkeys = new HotkeyService(Settings);
@@ -143,6 +147,26 @@ public sealed class AppServices : IDisposable
         else Microphone.Stop();
     }
 
+    /// <summary>
+    /// Bring the audio stack back in line with the settings after a device dropped out or
+    /// came back, touching only what is actually wrong.
+    ///
+    /// The difference from <see cref="StartAudio"/> is the microphone. That restarts it
+    /// every time, because it is called when somebody changed a setting and the microphone
+    /// may be one of the things they changed. This runs on its own, unasked, and restarting
+    /// a microphone that was fine because a headset blinked would put a gap in somebody's
+    /// voice for no reason.
+    /// </summary>
+    public void HealAudio()
+    {
+        Engine.ApplyAudioSettings();
+
+        if (!Microphone.NeedsAttention()) return;
+
+        if (Settings.Settings.Microphone.PassthroughEnabled) Microphone.Start();
+        else Microphone.Stop();
+    }
+
     public void Dispose()
     {
         // Saving comes first, before anything that can block. Stopping a WASAPI device waits
@@ -159,6 +183,7 @@ public sealed class AppServices : IDisposable
         // Named and timed. When shutting down overruns, which device it was is the question.
         Step("stream overlay", () => Overlay.Dispose());
         Step("hotkeys", () => Hotkeys.Dispose());
+        Step("audio supervisor", () => Supervisor.Dispose());
         Step("microphone", () => Microphone.Dispose());
         Step("audio outputs", () => Engine.Dispose());
         Step("audio devices", () => Devices.Dispose());

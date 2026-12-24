@@ -90,6 +90,76 @@ public sealed class MicPassthrough : IDisposable
 
     public event EventHandler? StateChanged;
 
+    /// <summary>
+    /// Raised from the capture thread when the microphone stops on its own — unplugged, or
+    /// taken away by Windows. Restarting is left to whoever is listening.
+    /// </summary>
+    public event EventHandler? Faulted;
+
+    /// <summary>Which runs of the output buses the microphone was mixed into when it started.</summary>
+    private (int Virtual, int Monitor) _attachedTo;
+
+    private string? _lastLoggedFailure;
+
+    /// <summary>
+    /// The output runs the microphone ought to be mixed into right now. An output that is
+    /// reopened is a new mixer with nothing in it, so the microphone that was in the old
+    /// one is talking into nothing — and nothing about the microphone itself has changed
+    /// to give that away. Comparing this with what it attached to is how it shows.
+    /// </summary>
+    private (int Virtual, int Monitor) WantedAttachment()
+    {
+        var mic = _settings.Settings.Microphone;
+
+        var toVirtual = _engine.VirtualMicBus.IsRunning ? _engine.VirtualMicBus.Generation : 0;
+
+        var toMonitor = mic.MonitorEnabled && _engine.MonitorBus.IsRunning && !_engine.OutputsShareDevice
+            ? _engine.MonitorBus.Generation
+            : 0;
+
+        return (toVirtual, toMonitor);
+    }
+
+    /// <summary>
+    /// Whether passthrough is not what the settings ask for: stopped when it should be
+    /// running, running when it should not be, mixed into an output that has since been
+    /// reopened, or on a stand-in while the chosen microphone has come back.
+    /// </summary>
+    public bool NeedsAttention()
+    {
+        if (_disposed) return false;
+
+        var mic = _settings.Settings.Microphone;
+        if (!mic.PassthroughEnabled) return IsRunning;
+
+        // Nothing to mix it into yet. It is started when an output comes up, which shows
+        // here as the attachment changing.
+        if (!_engine.VirtualMicBus.IsRunning && !_engine.MonitorBus.IsRunning) return false;
+
+        if (!IsRunning) return true;
+        if (WantedAttachment() != _attachedTo) return true;
+
+        var device = _devices.Resolve(mic.InputDeviceId, DeviceKind.Input);
+        return device is not null && device.ID != DeviceId;
+    }
+
+    /// <summary>Log a failure to start in full once, and quietly while it keeps happening.</summary>
+    private void ReportFailure(string message, Exception? ex = null)
+    {
+        LastError = message;
+
+        if (message == _lastLoggedFailure)
+        {
+            Log.Debug($"Mic passthrough still cannot start: {message}");
+            return;
+        }
+
+        _lastLoggedFailure = message;
+
+        if (ex is not null) Log.Error("Mic passthrough failed to start", ex);
+        else Log.Warn($"Mic passthrough: {message}");
+    }
+
     // -----------------------------------------------------------------------
 
     /// <summary>Start or restart capture using the current settings.</summary>
@@ -111,7 +181,7 @@ public sealed class MicPassthrough : IDisposable
                 var device = _devices.Resolve(mic.InputDeviceId, DeviceKind.Input);
                 if (device is null)
                 {
-                    LastError = "No microphone available.";
+                    ReportFailure("No microphone available.");
                     return false;
                 }
 
@@ -122,20 +192,19 @@ public sealed class MicPassthrough : IDisposable
                 if (IsVirtualCable(device.FriendlyName) && _engine.VirtualMicBus.IsRunning
                     && IsVirtualCable(_engine.VirtualMicBus.DeviceName))
                 {
-                    LastError =
+                    ReportFailure(
                         $"'{device.FriendlyName}' is the listening end of a virtual cable, and the " +
                         $"soundboard is playing into '{_engine.VirtualMicBus.DeviceName}'. Passing it " +
                         "through would feed the soundboard back into itself. Choose your real " +
-                        "microphone instead.";
+                        "microphone instead.");
 
-                    Log.Warn(LastError);
                     return false;
                 }
 
                 _engineFormat = _engine.VirtualMicBus.Format ?? _engine.MonitorBus.Format;
                 if (_engineFormat is null)
                 {
-                    LastError = "Start an output device before enabling passthrough.";
+                    ReportFailure("Start an output device before enabling passthrough.");
                     return false;
                 }
 
@@ -188,6 +257,9 @@ public sealed class MicPassthrough : IDisposable
                 IsRunning = true;
                 LastError = null;
 
+                _attachedTo = WantedAttachment();
+                _lastLoggedFailure = null;
+
                 Log.Info($"Mic passthrough started on '{DeviceName}' " +
                          $"({_captureRate} Hz, {_captureChannels} ch, {bufferMs} ms).");
 
@@ -196,8 +268,7 @@ public sealed class MicPassthrough : IDisposable
             }
             catch (Exception ex)
             {
-                LastError = ex.Message;
-                Log.Error("Mic passthrough failed to start", ex);
+                ReportFailure(ex.Message, ex);
                 CleanUp();
                 return false;
             }
@@ -452,6 +523,9 @@ public sealed class MicPassthrough : IDisposable
             Log.Error("Mic capture stopped unexpectedly", e.Exception);
         }
         StateChanged?.Invoke(this, EventArgs.Empty);
+
+        try { Faulted?.Invoke(this, EventArgs.Empty); }
+        catch (Exception ex) { Log.Debug($"Mic fault handler threw: {ex.Message}"); }
     }
 
     public void Stop()

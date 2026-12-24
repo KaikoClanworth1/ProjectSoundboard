@@ -580,6 +580,18 @@ public sealed partial class AudioSettingsViewModel : ObservableObject
         StatusText = "Master processing reset to defaults.";
     }
 
+    /// <summary>
+    /// Bring the page up to date after the outputs were reopened behind its back — a device
+    /// that dropped out and came back, rather than anything changed on the page itself.
+    /// </summary>
+    public void RefreshAfterRecovery()
+    {
+        RefreshDevices();
+
+        ErrorText = _services.Engine.VirtualMicBus.LastError
+                    ?? _services.Engine.MonitorBus.LastError;
+    }
+
     public void UpdateLive()
     {
         var engine = _services.Engine;

@@ -103,12 +103,24 @@ internal sealed class MasterChain : ISampleProvider
         }
     }
 
+    /// <summary>
+    /// When the sound card last asked for audio, on the system's millisecond clock. It asks
+    /// continuously while the device is alive, silence included, so this standing still is
+    /// how a device that has stopped taking audio without saying so is told apart from one
+    /// that is merely quiet.
+    /// </summary>
+    public long LastReadTick => Volatile.Read(ref _lastReadTick);
+
+    private long _lastReadTick = Environment.TickCount64;
+
     public int Read(float[] buffer, int offset, int count)
     {
         // This runs on the render thread, which belongs to NAudio — so this is the only
         // place we can reach it to tell Windows it is audio work. After the first call it
         // is a thread-static check and nothing else.
         MmcssThread.EnsureRegistered("Pro Audio", high: true);
+
+        Volatile.Write(ref _lastReadTick, Environment.TickCount64);
 
         var read = _source.Read(buffer, offset, count);
         if (read <= 0) return read;
@@ -160,6 +172,51 @@ public sealed class OutputBus : IDisposable
     public string Name { get; }
 
     public bool IsRunning { get; private set; }
+
+    /// <summary>
+    /// Counts every time the bus is opened. Two runs on the same device look identical from
+    /// outside — same name, same id, running — but everything that was playing on the first
+    /// is gone, and this is how anything holding on to the old run can tell.
+    /// </summary>
+    public int Generation { get; private set; }
+
+    /// <summary>
+    /// Raised when the device stops on its own: unplugged, switched off, taken away by
+    /// Windows. Comes from the audio thread, and says only that it happened — reopening is
+    /// for whoever is listening to decide, somewhere it is safe to do it.
+    /// </summary>
+    public event EventHandler? Faulted;
+
+    private long _startedTick;
+    private int _stallStrikes;
+    private string? _lastLoggedFailure;
+
+    /// <summary>
+    /// Whether the device has stopped taking audio while still claiming to be running.
+    ///
+    /// Call it about once a second. It answers true on the second look in a row, not the
+    /// first: waking from sleep moves the clock on by hours in one step, and for a moment
+    /// every healthy device looks as if it has been silent all night.
+    /// </summary>
+    public bool CheckStalled()
+    {
+        var chain = _chain;
+
+        if (!IsRunning || chain is null)
+        {
+            _stallStrikes = 0;
+            return false;
+        }
+
+        var last = Math.Max(_startedTick, chain.LastReadTick);
+        var quiet = Environment.TickCount64 - last > StallAfterMs;
+
+        _stallStrikes = quiet ? _stallStrikes + 1 : 0;
+        return _stallStrikes >= 2;
+    }
+
+    /// <summary>Far longer than any buffer, so only a device that has really stopped trips it.</summary>
+    private const int StallAfterMs = 3000;
 
     /// <summary>Friendly name of the device currently in use, for the UI.</summary>
     public string? DeviceName { get; private set; }
@@ -246,14 +303,34 @@ public sealed class OutputBus : IDisposable
                 IsRunning = true;
                 LastError = null;
 
+                Generation++;
+                _startedTick = Environment.TickCount64;
+                _stallStrikes = 0;
+                _lastLoggedFailure = null;
+
                 Log.Info($"{Name} bus started on '{DeviceName}' " +
                          $"({sampleRate} Hz, {channels} ch, {LatencyMs} ms buffer).");
                 return true;
             }
             catch (Exception ex)
             {
-                LastError = ex.Message;
-                Log.Error($"{Name} bus failed to start on '{device.FriendlyName}'", ex);
+                LastError = Explain(ex);
+
+                // Said once in full. Opening is retried until the device is back, and the
+                // same failure every few seconds would bury everything else in the log.
+                var name = SafeName(device);
+                var failure = $"{name}|{ex.HResult}";
+
+                if (failure != _lastLoggedFailure)
+                {
+                    _lastLoggedFailure = failure;
+                    Log.Error($"{Name} bus failed to start on '{name}'", ex);
+                }
+                else
+                {
+                    Log.Debug($"{Name} bus still cannot start on '{name}': {ex.Message}");
+                }
+
                 CleanUp();
                 return false;
             }
@@ -262,10 +339,43 @@ public sealed class OutputBus : IDisposable
 
     private void OnPlaybackStopped(object? sender, StoppedEventArgs e)
     {
-        if (e.Exception is null) return;
-        LastError = e.Exception.Message;
-        Log.Error($"{Name} bus stopped unexpectedly", e.Exception);
+        // Only ever reached when the device stopped by itself: Stop() lets go of this
+        // handler before it asks. So with or without an exception, the bus is no longer
+        // playing anything, and saying it is running would leave every sound sent to it
+        // going nowhere with nothing reporting a problem.
         IsRunning = false;
+
+        if (e.Exception is not null)
+        {
+            LastError = Explain(e.Exception);
+            Log.Error($"{Name} bus stopped unexpectedly", e.Exception);
+        }
+        else
+        {
+            LastError = "The audio device stopped.";
+            Log.Warn($"{Name} bus stopped without being asked to.");
+        }
+
+        try { Faulted?.Invoke(this, EventArgs.Empty); }
+        catch (Exception ex) { Log.Debug($"{Name} fault handler threw: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Windows reports a device going away as a bare number. It is the one failure people
+    /// actually meet — a headset switched off, a cable pulled — so it gets words.
+    /// </summary>
+    private static string Explain(Exception ex) => unchecked((uint)ex.HResult) switch
+    {
+        0x88890004 => "The audio device was disconnected or switched off.",
+        0x8889000A => "The audio device is in use by another program in exclusive mode.",
+        0x88890008 => "The audio device does not support this format.",
+        _ => ex.Message
+    };
+
+    private static string SafeName(MMDevice device)
+    {
+        try { return device.FriendlyName; }
+        catch { return "the selected device"; }
     }
 
     // The mixer has a lock of its own, and it holds it while reading — which is when it

@@ -39,6 +39,9 @@ public sealed class AudioEngine : IDisposable
         VirtualMicBus = new OutputBus("Virtual mic");
         MonitorBus = new OutputBus("Monitor");
 
+        VirtualMicBus.Faulted += (_, _) => OutputFaulted?.Invoke(this, EventArgs.Empty);
+        MonitorBus.Faulted += (_, _) => OutputFaulted?.Invoke(this, EventArgs.Empty);
+
         // Drives progress bars and prunes finished handles.
         // Same reasoning as the library's debounce: this is a pool thread, and anything that
         // escapes here ends the process instead of being caught. Ten times a second is a lot
@@ -62,6 +65,12 @@ public sealed class AudioEngine : IDisposable
 
     /// <summary>Raised when a sound starts, stops or finishes.</summary>
     public event EventHandler? PlaybackChanged;
+
+    /// <summary>
+    /// Raised from the audio thread when an output device stops on its own. Nothing is
+    /// reopened here: that has to happen where the rest of the app can be kept in step.
+    /// </summary>
+    public event EventHandler? OutputFaulted;
 
     /// <summary>Raised ~10x/second while anything is playing, for progress UI.</summary>
     public event EventHandler? Tick10Hz;
@@ -111,13 +120,7 @@ public sealed class AudioEngine : IDisposable
         var audio = _settings.Settings.Audio;
         var perf = _settings.Settings.Performance;
 
-        var sampleRate = audio.SampleRate is 44100 or 48000 or 96000 ? audio.SampleRate : 48000;
-        var channels = audio.Channels is 1 or 2 ? audio.Channels : 2;
-
-        // Low latency mode requests the smallest buffer we are willing to ask for.
-        var latency = audio.LowLatencyMode
-            ? Math.Clamp(audio.BufferSizeMs, 5, 40)
-            : Math.Clamp(audio.BufferSizeMs, 10, 200);
+        var (sampleRate, channels, latency) = WantedFormat();
 
         Cache.Configure(sampleRate, channels);
 
@@ -142,15 +145,78 @@ public sealed class AudioEngine : IDisposable
             }
 
             var device = _devices.Resolve(deviceId, DeviceKind.Output);
-            if (bus.Matches(device?.ID, sampleRate, channels, latency)) return;
+
+            // Left alone only if it is right and alive. A bus on the right device that has
+            // stopped taking audio matches every setting and plays nothing.
+            if (bus.Matches(device?.ID, sampleRate, channels, latency) && !_stalled.Contains(bus)) return;
 
             bus.Start(device, sampleRate, channels, latency);
         }
+
+        _stalled.Clear();
 
         VirtualMicBus.Volume = audio.VirtualMicVolume * audio.MasterVolume;
         MonitorBus.Volume = audio.MonitorVolume * audio.MasterVolume;
 
         ApplyProcessingSettings();
+    }
+
+    private (int SampleRate, int Channels, int Latency) WantedFormat()
+    {
+        var audio = _settings.Settings.Audio;
+
+        var sampleRate = audio.SampleRate is 44100 or 48000 or 96000 ? audio.SampleRate : 48000;
+        var channels = audio.Channels is 1 or 2 ? audio.Channels : 2;
+
+        // Low latency mode requests the smallest buffer we are willing to ask for.
+        var latency = audio.LowLatencyMode
+            ? Math.Clamp(audio.BufferSizeMs, 5, 40)
+            : Math.Clamp(audio.BufferSizeMs, 10, 200);
+
+        return (sampleRate, channels, latency);
+    }
+
+    /// <summary>Buses found to have stopped taking audio, to be reopened on the next apply.</summary>
+    private readonly HashSet<OutputBus> _stalled = new();
+
+    /// <summary>
+    /// Whether the outputs are not what the settings ask for: a device that dropped out, one
+    /// that failed to open, one that has gone quiet, or the chosen device coming back while
+    /// a stand-in is being used. Call it about once a second, from the thread that applies
+    /// settings; when it says yes, <see cref="ApplyAudioSettings"/> puts it right.
+    ///
+    /// A bus with nothing at all to open is not a reason — there is no device, so there is
+    /// nothing to do until one appears, and that arrives as a device change of its own.
+    /// </summary>
+    public bool NeedsAttention()
+    {
+        if (_disposed) return false;
+
+        var audio = _settings.Settings.Audio;
+        var (sampleRate, channels, latency) = WantedFormat();
+
+        var mic = Wrong(VirtualMicBus, audio.VirtualMicEnabled, audio.VirtualMicDeviceId);
+        var monitor = Wrong(MonitorBus, audio.MonitorEnabled, audio.MonitorDeviceId);
+
+        return mic || monitor;
+
+        bool Wrong(OutputBus bus, bool enabled, string? deviceId)
+        {
+            if (!enabled) return bus.IsRunning;
+
+            if (bus.CheckStalled())
+            {
+                if (_stalled.Add(bus))
+                    Log.Warn($"{bus.Name} bus on '{bus.DeviceName}' has stopped taking audio; reopening it.");
+
+                return true;
+            }
+
+            var device = _devices.Resolve(deviceId, DeviceKind.Output);
+            if (device is null) return bus.IsRunning;
+
+            return !bus.Matches(device.ID, sampleRate, channels, latency);
+        }
     }
 
     /// <summary>Push EQ / dynamics settings into both buses without reopening devices.</summary>
@@ -198,6 +264,10 @@ public sealed class AudioEngine : IDisposable
     public PlaybackHandle? Play(SoundEntry entry, PlayTarget target = PlayTarget.Both)
     {
         if (_disposed) return null;
+
+        // Choosing a sound is deciding what plays. Anything still being held for an output
+        // to come back is let go rather than turning up later on top of this.
+        lock (_gate) _parked.Clear();
 
         var playback = _settings.Settings.Playback;
 
@@ -340,39 +410,101 @@ public sealed class AudioEngine : IDisposable
         // voices away, and a voice that has gone has no position left to ask for.
         var playing = Active
             .Where(h => !h.IsCompleted)
-            .Select(h => (Handle: h, At: h.PositionSeconds, Paused: h.IsPaused))
+            .Select(h => new Parked(h, h.SoundId, h.FurthestPositionSeconds, h.IsPaused, h.IsPreview, Environment.TickCount64))
             .ToList();
 
         var before = Routing();
         reconfigure();
 
-        if (playing.Count == 0 || Routing() == before) return [];
-
-        var moved = new List<Moved>();
-
-        foreach (var (old, at, paused) in playing)
+        List<Parked> waiting;
+        lock (_gate)
         {
-            old.Stop(0);
-
-            var entry = find(old.SoundId);
-            if (entry is null || !File.Exists(entry.FilePath)) continue;
-
-            var handle = StartVoices(entry, PlayTarget.Both);
-            if (handle is null) continue;
-
-            handle.Seek(at);
-            if (paused) handle.Pause();
-
-            moved.Add(new Moved(old, handle));
+            // Sounds that were playing when the outputs went, and have had nowhere to go
+            // since. Not for ever: a song picking itself up an hour after the headset was
+            // switched off is not carrying on, it is a surprise.
+            _parked.RemoveAll(w => Environment.TickCount64 - w.Since > ParkedForMs);
+            waiting = _parked.ToList();
         }
 
-        Log.Info($"Outputs changed; moved {moved.Count} playing sound(s) onto them.");
+        if (playing.Count == 0 && waiting.Count == 0) return [];
+        if (Routing() == before) return [];
+
+        var moved = new List<Moved>();
+        var stillWaiting = new List<Parked>();
+        var somewhereToPlay = VirtualMicBus.IsRunning || MonitorBus.IsRunning;
+
+        foreach (var sound in playing.Concat(waiting))
+        {
+            sound.From.Stop(0);
+
+            // A bus that died took its voices with it without telling them. Stopping asks
+            // nicely and nothing is left to hear it, so the old copy is ended outright —
+            // otherwise it sits in the list as a sound that is playing for ever.
+            sound.From.Abandon();
+
+            // Nothing is running to play it on. The device may be a moment from coming
+            // back, so the sound is kept — where it had got to and all — rather than lost
+            // to one failed attempt at reopening.
+            if (!somewhereToPlay)
+            {
+                stillWaiting.Add(sound);
+                continue;
+            }
+
+            var entry = find(sound.SoundId);
+            if (entry is null || !File.Exists(entry.FilePath)) continue;
+
+            // A preview was only ever in the user's own ears, and moving it must not be how
+            // it gets broadcast.
+            var handle = StartVoices(entry, sound.Preview ? PlayTarget.Monitor : PlayTarget.Both);
+            if (handle is null) continue;
+
+            handle.Seek(sound.At);
+            if (sound.Paused) handle.Pause();
+
+            moved.Add(new Moved(sound.From, handle));
+        }
+
+        lock (_gate)
+        {
+            _parked.Clear();
+            _parked.AddRange(stillWaiting);
+        }
+
+        if (stillWaiting.Count > 0)
+            Log.Info($"No output is running; holding {stillWaiting.Count} sound(s) until one is.");
+
+        if (moved.Count > 0)
+            Log.Info($"Outputs changed; moved {moved.Count} playing sound(s) onto them.");
+
         return moved;
     }
 
+    /// <summary>A sound waiting for an output to play on, and where it had got to.</summary>
+    private sealed record Parked(PlaybackHandle From, string SoundId, double At, bool Paused, bool Preview, long Since);
+
+    private readonly List<Parked> _parked = new();
+
+    /// <summary>How long a sound is held for an output to come back before it is let go.</summary>
+    private const int ParkedForMs = 120_000;
+
+    /// <summary>
+    /// Whether this sound stopped only because there was nothing to play it on, and will be
+    /// picked up again when there is. To anything following a sound to see when it ends,
+    /// that is not the end.
+    /// </summary>
+    public bool IsHeldForOutput(PlaybackHandle handle)
+    {
+        lock (_gate) return _parked.Any(w => ReferenceEquals(w.From, handle));
+    }
+
+    /// <summary>True when at least one output is open, so a sound has somewhere to go.</summary>
+    public bool HasRunningOutput => VirtualMicBus.IsRunning || MonitorBus.IsRunning;
+
     /// <summary>Which devices the sound is actually going to, as opposed to what is asked for.</summary>
-    private (bool, string?, bool, string?) Routing() =>
-        (VirtualMicBus.IsRunning, VirtualMicBus.DeviceId, MonitorBus.IsRunning, MonitorBus.DeviceId);
+    private (bool, string?, int, bool, string?, int) Routing() =>
+        (VirtualMicBus.IsRunning, VirtualMicBus.DeviceId, VirtualMicBus.Generation,
+         MonitorBus.IsRunning, MonitorBus.DeviceId, MonitorBus.Generation);
 
     private bool AddVoice(PlaybackHandle handle, OutputBus bus, string path, VoiceSettings settings)
     {
@@ -416,6 +548,10 @@ public sealed class AudioEngine : IDisposable
 
     public void StopAll(int fadeMs = -1)
     {
+        // Stopping is somebody deciding what plays. Anything being held for an output to
+        // come back is let go, so it does not start up again over the top of that.
+        lock (_gate) _parked.Clear();
+
         if (fadeMs < 0) fadeMs = _settings.Settings.Playback.GlobalFadeOutMs;
         foreach (var handle in Active) handle.Stop(fadeMs);
     }
