@@ -1,4 +1,4 @@
-﻿using System.Threading;
+using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
 using ProjectSoundboard.App.Services;
@@ -22,6 +22,15 @@ public partial class App : Application
 
         // A second copy would fight the first one for the virtual cable and the hotkeys.
         _instanceMutex = new Mutex(true, SingleInstanceMutexName, out var isFirstInstance);
+
+#if DEBUG
+        // Development builds only: lets a build under test run next to the copy somebody is
+        // actually using, which is the only way to try a change without asking them to close
+        // it first. A debug build keeps its own Data folder, so the two share nothing but
+        // the audio devices. Not compiled into anything that is released.
+        if (Environment.GetEnvironmentVariable("PSB_ALLOW_SECOND_INSTANCE") == "1") isFirstInstance = true;
+#endif
+
         if (!isFirstInstance)
         {
             MessageBox.Show(
@@ -94,7 +103,9 @@ public partial class App : Application
             }
         }
 
+        var startup = System.Diagnostics.Stopwatch.StartNew();
         _services.StartAudio();
+        var audioMs = startup.ElapsedMilliseconds;
 
         // Written only now, with the audio stack up: the setup section is the useful half of
         // this report, and before StartAudio every device reads as "none".
@@ -107,8 +118,22 @@ public partial class App : Application
         _hangDetector.Start();
 
         var main = new MainWindow();
+        var builtMs = startup.ElapsedMilliseconds;
+
         MainWindow = main;
         ShutdownMode = ShutdownMode.OnMainWindowClose;
+
+        // Where the time went between being started and being usable, in one line. "It is
+        // slow to open" cannot be acted on; "the window took two seconds to draw" can.
+        main.ContentRendered += (_, _) =>
+        {
+            var drawnMs = startup.ElapsedMilliseconds;
+            var sinceLaunch = (DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalMilliseconds;
+
+            Log.Info($"Started in {sinceLaunch:0} ms: audio {audioMs} ms, building the window " +
+                     $"{builtMs - audioMs} ms, drawing it {drawnMs - builtMs} ms; " +
+                     $"{sinceLaunch - drawnMs:0} ms before that loading the app and its settings.");
+        };
 
         // Say it in the status strip rather than with a dialog. A crash is worth mentioning,
         // but not worth a box in the way every time the app is opened afterwards.

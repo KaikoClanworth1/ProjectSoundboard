@@ -287,6 +287,31 @@ internal static class Program
             }
         }
 
+        // ---- two tracks with the same name, fetched at the same moment -----------------
+        Console.WriteLine();
+        Console.WriteLine("downloading it twice at once, under one name…");
+
+        var one = new YouTubeDownloader(tool);
+        var two = new YouTubeDownloader(tool);
+
+        var pair = await Task.WhenAll(
+            one.DownloadMp3Async(info.Url, folder, "Same Name", 192, null),
+            two.DownloadMp3Async(info.Url, folder, "Same Name", 192, null));
+
+        var names = pair.Where(f => f is not null).Select(f => Path.GetFileName(f!)).ToList();
+        Console.WriteLine($"  files     : {string.Join(", ", names)}");
+
+        if (names.Count != 2 || names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != 2)
+        {
+            Console.WriteLine("FAIL — both downloads were given the same name to write to.");
+            failures++;
+        }
+        else if (pair.Any(f => new FileInfo(f!).Length < 20_000))
+        {
+            Console.WriteLine("FAIL — one of them wrote over the other on the way.");
+            failures++;
+        }
+
         try { Directory.Delete(folder, true); Console.WriteLine("  cleaned up"); }
         catch { /* leaving a temp folder behind is not a failure */ }
 

@@ -17,6 +17,9 @@ public sealed class ImageCacheService
         public required long Bytes { get; init; }
         public required long Stamp { get; init; }
         public DateTime LastUsed { get; set; }
+
+        /// <summary>When the file was last looked at to see whether it had changed.</summary>
+        public long CheckedTick { get; set; }
     }
 
     private readonly Dictionary<string, Entry> _cache = new(StringComparer.OrdinalIgnoreCase);
@@ -43,9 +46,28 @@ public sealed class ImageCacheService
     /// Get a thumbnail, decoding it if necessary. Returns null when the file is missing
     /// or is not a readable image.
     /// </summary>
+    private const int RecheckAfterMs = 5000;
+
     public BitmapSource? Get(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return null;
+
+        // Straight from memory when the file was looked at a moment ago. Every tile asks
+        // for its picture twice each time it is drawn — once for the picture and once to
+        // see whether it has one — and each of those used to go to the disk to check the
+        // file had not changed. Scrolling a grid of artwork was a disk request per tile,
+        // twice, on the interface thread. Artwork only changes through this app, which
+        // says so when it does, so checking every few seconds is more than enough.
+        var now = Environment.TickCount64;
+
+        lock (_gate)
+        {
+            if (_cache.TryGetValue(path, out var recent) && now - recent.CheckedTick < RecheckAfterMs)
+            {
+                recent.LastUsed = DateTime.UtcNow;
+                return recent.Image;
+            }
+        }
 
         long stamp;
         try
@@ -61,6 +83,7 @@ public sealed class ImageCacheService
             if (_cache.TryGetValue(path, out var hit) && hit.Stamp == stamp)
             {
                 hit.LastUsed = DateTime.UtcNow;
+                hit.CheckedTick = now;
                 return hit.Image;
             }
         }
@@ -82,7 +105,8 @@ public sealed class ImageCacheService
                 Image = decoded,
                 Bytes = bytes,
                 Stamp = stamp,
-                LastUsed = DateTime.UtcNow
+                LastUsed = DateTime.UtcNow,
+                CheckedTick = now
             };
 
             _bytes += bytes;

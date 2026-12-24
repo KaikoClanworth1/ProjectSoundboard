@@ -110,28 +110,124 @@ public sealed class LibraryService : IDisposable
 
     public void Save()
     {
-        LibraryData snapshot;
-        lock (_gate)
+        // Taking the copy and writing it are one step, under one lock. Saves now come from
+        // more than one thread, and without this the copy taken first could be the one
+        // written last — an older library over a newer one, with nothing left marked as
+        // needing to be saved again.
+        lock (_saveGate)
         {
-            _dirty = false;
-            snapshot = new LibraryData
+            LibraryData snapshot;
+            lock (_gate)
             {
-                SchemaVersion = _data.SchemaVersion,
-                Sounds = _data.Sounds.ToList(),
-                Groups = _data.Groups.ToList(),
-                History = _data.History.ToList(),
-                LastScanUtc = _data.LastScanUtc
-            };
-        }
+                _dirty = false;
+                snapshot = new LibraryData
+                {
+                    SchemaVersion = _data.SchemaVersion,
+                    Sounds = _data.Sounds.ToList(),
+                    Groups = _data.Groups.ToList(),
+                    History = _data.History.ToList(),
+                    LastScanUtc = _data.LastScanUtc
+                };
+            }
 
-        JsonStore.Save(AppPaths.LibraryFile, snapshot);
+            try
+            {
+                JsonStore.Save(AppPaths.LibraryFile, snapshot);
+            }
+            catch
+            {
+                // Not on disk, so still changed. Without this a save that failed was the
+                // last anybody heard of it, and closing the app skipped it as already done.
+                lock (_gate) _dirty = true;
+                throw;
+            }
+        }
     }
 
+    private readonly Lock _saveGate = new();
+
+    /// <summary>
+    /// Write the library out now if anything has changed, and wait for it. For shutting
+    /// down, and anywhere else that needs to know it is on disk before carrying on.
+    /// </summary>
     public void SaveIfDirty()
     {
+        // A save already under way took its copy of the library before whatever has
+        // changed since, so it is waited for rather than raced.
+        try { _backgroundSave?.Wait(TimeSpan.FromSeconds(10)); }
+        catch { /* it logs its own failure and leaves the library marked as changed */ }
+
         bool dirty;
         lock (_gate) dirty = _dirty;
         if (dirty) Save();
+    }
+
+    /// <summary>
+    /// Long enough to gather up a slider being dragged or a run of sounds being played,
+    /// short enough that losing power loses next to nothing.
+    /// </summary>
+    private const int SaveAfterMs = 3000;
+
+    private Task? _backgroundSave;
+    private long _saveDueTick;
+    private int _savingInBackground;
+
+    /// <summary>
+    /// Write the library out if something changed a few seconds ago, without making the
+    /// caller wait. Safe to call as often as you like, which is the point: it is called
+    /// twenty times a second from the interface.
+    ///
+    /// It used to be <see cref="SaveIfDirty"/> that was called there, and that writes the
+    /// whole library — a megabyte for a thousand sounds, and it grows with every one — on
+    /// the calling thread, the moment anything is marked as changed. Playing a sound
+    /// changes its play count, so every sound played froze the interface for a full save
+    /// within a twentieth of a second, and dragging a volume slider did it over and over
+    /// for as long as the drag lasted.
+    ///
+    /// Now a change is written three seconds after it is first seen, along with however
+    /// many more arrive in the meantime, and on another thread.
+    /// </summary>
+    public void SaveIfDue()
+    {
+        bool dirty;
+        lock (_gate) dirty = _dirty;
+
+        if (!dirty)
+        {
+            _saveDueTick = 0;
+            return;
+        }
+
+        var now = Environment.TickCount64;
+
+        if (_saveDueTick == 0)
+        {
+            _saveDueTick = now + SaveAfterMs;
+            return;
+        }
+
+        if (now < _saveDueTick) return;
+        if (Interlocked.Exchange(ref _savingInBackground, 1) != 0) return;
+
+        _saveDueTick = 0;
+
+        _backgroundSave = Task.Run(() =>
+        {
+            try
+            {
+                Save();
+            }
+            catch (Exception ex)
+            {
+                // Still changed, as far as anybody knows, so it is tried again next time.
+                MarkDirty();
+                Log.Warn($"Saving the library in the background failed: {ex.Message}");
+            }
+            finally
+            {
+                Volatile.Write(ref _savingInBackground, 0);
+            }
+        });
     }
 
     private void MarkDirty()
@@ -170,9 +266,30 @@ public sealed class LibraryService : IDisposable
 
         try
         {
-            var folders = _settings.Settings.Library.Folders
+            var wanted = _settings.Settings.Library.Folders
                 .Where(f => f.Enabled && !string.IsNullOrWhiteSpace(f.Path))
                 .ToList();
+
+            // Only the folders that can be read right now. One on a drive that is unplugged
+            // or still spinning up has no files to list, and taking that at face value meant
+            // every sound in it was written off: marked missing, or removed outright along
+            // with whatever had been set on it. A folder that is not there is unknown, not
+            // empty, and its sounds are left exactly as they are until it can be looked at.
+            var folders = new List<LibraryFolder>();
+
+            foreach (var folder in wanted)
+            {
+                if (Directory.Exists(folder.Path)) folders.Add(folder);
+                else Log.Warn($"Library folder is not available, so it was not scanned: {folder.Path}");
+            }
+
+            bool dirtyBefore;
+            int groupsBefore;
+            lock (_gate)
+            {
+                dirtyBefore = _dirty;
+                groupsBefore = _data.Groups.Count;
+            }
 
             var extensions = new HashSet<string>(
                 _settings.Settings.Library.Extensions.Select(e => e.ToLowerInvariant()),
@@ -190,12 +307,6 @@ public sealed class LibraryService : IDisposable
 
                 Parallel.ForEach(folders, options, folder =>
                 {
-                    if (!Directory.Exists(folder.Path))
-                    {
-                        Log.Warn($"Library folder missing: {folder.Path}");
-                        return;
-                    }
-
                     Report(new ScanProgress { CurrentFolder = folder.Path, Discovered = found.Count });
 
                     foreach (var file in EnumerateAudioFiles(folder.Path, folder.Recursive, extensions, ct))
@@ -228,10 +339,15 @@ public sealed class LibraryService : IDisposable
                     .ToList();
 
                 stale = _data.Sounds
-                    .Where(s => found.ContainsKey(Normalize(s.FilePath))
-                                && AudioFileMetadataReader.NeedsRefresh(s))
+                    .Where(s => found.ContainsKey(Normalize(s.FilePath)))
                     .ToList();
             }
+
+            // Asking the disk about every file is done out here, not inside the lock above.
+            // The interface takes that lock many times a second, and waiting behind a look
+            // at every file in the library is a freeze that grows with the library.
+            var present = stale;
+            stale = present.Where(AudioFileMetadataReader.NeedsRefresh).ToList();
 
             // --- create entries for new files (metadata read in parallel) ---
             var created = new ConcurrentBag<SoundEntry>();
@@ -285,9 +401,25 @@ public sealed class LibraryService : IDisposable
             var newcomers = created.ToList();
             var renamed = 0;
 
+            var changed = stale.Count > 0;
+
             lock (_gate)
             {
                 renamed = TakeBackMoved(gone, newcomers);
+
+                // A file that is there is not missing. The flag was only ever cleared when
+                // the file had also changed, so one that simply came back — a drive plugged
+                // in again, something restored from the Recycle Bin — stayed greyed out and
+                // refused to play until it was repaired by hand.
+                foreach (var entry in present)
+                {
+                    if (!entry.IsMissing) continue;
+
+                    entry.IsMissing = false;
+                    changed = true;
+                }
+
+                changed |= renamed > 0 || newcomers.Count > 0;
 
                 foreach (var entry in newcomers)
                 {
@@ -306,7 +438,7 @@ public sealed class LibraryService : IDisposable
                     if (existing.GroupId is not null) continue;
 
                     existing.GroupId = groupId;
-                    _dirty = true;
+                    changed = true;
                 }
 
                 foreach (var entry in gone)
@@ -315,21 +447,33 @@ public sealed class LibraryService : IDisposable
                     // or remove them deliberately; drop untouched ones silently.
                     if (HasUserData(entry))
                     {
+                        // One that was already known to be missing is not news.
+                        if (entry.IsMissing) continue;
+
                         entry.IsMissing = true;
+                        changed = true;
                     }
                     else
                     {
                         _data.Sounds.Remove(entry);
                         _byPath.Remove(Normalize(entry.FilePath));
                         _byId.Remove(entry.Id);
+                        changed = true;
                     }
                 }
 
                 _data.LastScanUtc = DateTime.UtcNow;
-                _dirty = true;
+
+                // Groups made or filled in on the way count too.
+                changed |= _data.Groups.Count != groupsBefore || (_dirty && !dirtyBefore);
+
+                if (changed) _dirty = true;
             }
 
-            Save();
+            // Only when there is something to write. Every start used to end its scan by
+            // saving the whole library and telling the interface to rebuild every list it
+            // has, including on every start where nothing on disk had moved.
+            if (changed) Save();
 
             Report(new ScanProgress
             {
@@ -342,7 +486,8 @@ public sealed class LibraryService : IDisposable
 
             Log.Info($"Scan complete: {found.Count} files on disk, {newcomers.Count} added, " +
                      $"{renamed} renamed, {gone.Count} removed/missing.");
-            LibraryChanged?.Invoke(this, EventArgs.Empty);
+
+            if (changed) LibraryChanged?.Invoke(this, EventArgs.Empty);
         }
         catch (OperationCanceledException)
         {
@@ -558,52 +703,80 @@ public sealed class LibraryService : IDisposable
 
         if (live.Count == 0) return 0;
 
-        var absorbed = new HashSet<string>(StringComparer.Ordinal);
+        var kept = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var entry in gone)
         {
             if (entry.FileSizeBytes <= 0) continue;
-            if (!live.TryGetValue((entry.FileSizeBytes, entry.FileTicks), out var survivor)) continue;
-            if (ReferenceEquals(survivor, entry)) continue;
+            if (!live.TryGetValue((entry.FileSizeBytes, entry.FileTicks), out var newer)) continue;
+            if (ReferenceEquals(newer, entry)) continue;
 
-            survivor.CustomName ??= entry.CustomName;
-            survivor.ImagePath ??= entry.ImagePath;
-            survivor.Emoji ??= entry.Emoji;
-            survivor.GroupId ??= entry.GroupId;
+            // The original is the one that stays, at the file's new path, and the entry
+            // that was added for that path is the one that goes. It was the other way round,
+            // which kept the name and the artwork and lost everything tied to the sound's
+            // identity: the key bound to it, its volume and trim, its play count.
+            entry.CustomName ??= newer.CustomName;
+            entry.ImagePath ??= newer.ImagePath;
+            entry.Emoji ??= newer.Emoji;
+            entry.GroupId = newer.GroupId ?? entry.GroupId;
 
-            if (!survivor.IsFavorite) survivor.IsFavorite = entry.IsFavorite;
+            if (!entry.IsFavorite) entry.IsFavorite = newer.IsFavorite;
+            entry.PlayCount += newer.PlayCount;
 
-            foreach (var tag in entry.Tags.Where(t => !survivor.Tags.Contains(t)))
+            foreach (var tag in newer.Tags.Where(t => !entry.Tags.Contains(t)))
             {
-                survivor.Tags.Add(tag);
+                entry.Tags.Add(tag);
             }
 
             Log.Info($"'{Path.GetFileName(entry.FilePath)}' is already here as " +
-                     $"'{Path.GetFileName(survivor.FilePath)}'; dropping the missing one.");
+                     $"'{Path.GetFileName(newer.FilePath)}'; keeping the original's settings.");
 
-            absorbed.Add(entry.Id);
+            _byPath.Remove(Normalize(entry.FilePath));
+            _data.Sounds.Remove(newer);
+            _byId.Remove(newer.Id);
+
+            entry.FilePath = newer.FilePath;
+            entry.IsMissing = false;
+            _byPath[Normalize(entry.FilePath)] = entry;
+
+            // Anything that had started pointing at the newer one follows it across.
+            for (var i = 0; i < _data.History.Count; i++)
+            {
+                if (_data.History[i] == newer.Id) _data.History[i] = entry.Id;
+            }
+
+            foreach (var binding in _settings.Settings.Hotkeys.Where(h => h.SoundId == newer.Id))
+            {
+                binding.SoundId = entry.Id;
+            }
+
+            live.Remove((entry.FileSizeBytes, entry.FileTicks));
+            kept.Add(entry.Id);
             _dirty = true;
         }
 
-        if (absorbed.Count == 0) return 0;
+        if (kept.Count == 0) return 0;
 
-        gone.RemoveAll(e => absorbed.Contains(e.Id));
-
-        foreach (var id in absorbed)
-        {
-            if (!_byId.TryGetValue(id, out var entry)) continue;
-
-            _data.Sounds.Remove(entry);
-            _byPath.Remove(Normalize(entry.FilePath));
-            _byId.Remove(id);
-        }
-
-        return absorbed.Count;
+        gone.RemoveAll(e => kept.Contains(e.Id));
+        return kept.Count;
     }
 
-    private static bool HasUserData(SoundEntry e) =>
+    /// <summary>
+    /// Whether somebody has done anything to this sound that would be lost with it. One
+    /// that has is kept and marked missing when its file goes; one that has not is dropped.
+    ///
+    /// The list used to stop at the name, the artwork and the group, so a sound whose only
+    /// difference was its volume, its trim points or the key bound to it was thrown away —
+    /// and came back, if the file did, as a new sound that the key no longer pointed at.
+    /// </summary>
+    private bool HasUserData(SoundEntry e) =>
         e.HasCustomName || e.IsFavorite || e.PlayCount > 0
-        || e.Tags.Count > 0 || e.ImagePath is not null || e.GroupId is not null;
+        || e.Tags.Count > 0 || e.ImagePath is not null || e.GroupId is not null
+        || !string.IsNullOrEmpty(e.Emoji)
+        || Math.Abs(e.Volume - 1f) > 0.001f || Math.Abs(e.Speed - 1f) > 0.001f
+        || e.Loop || e.Normalize
+        || e.FadeInMs != 0 || e.FadeOutMs != 0 || e.TrimStartMs != 0 || e.TrimEndMs != 0
+        || _settings.Settings.Hotkeys.Any(h => string.Equals(h.SoundId, e.Id, StringComparison.Ordinal));
 
     private static string? DeriveFolderTag(string filePath, string rootPath)
     {
@@ -764,51 +937,38 @@ public sealed class LibraryService : IDisposable
         foreach (var p in paths) _pendingPaths.TryRemove(p, out _);
         if (paths.Count == 0) return;
 
-        var added = 0;
-        var removed = 0;
+        // Everything that touches the disk happens first, out here. Reading a file's tags
+        // inside the library's lock held up the interface, which wants that lock many times
+        // a second, for as long as the reading took.
+        var arrived = new List<SoundEntry>();
+        var vanished = new List<string>();
+        var stillThere = new List<SoundEntry>();
 
         foreach (var path in paths)
         {
             try
             {
-                var exists = File.Exists(path);
                 var key = Normalize(path);
 
-                lock (_gate)
+                SoundEntry? known;
+                lock (_gate) _byPath.TryGetValue(key, out known);
+
+                if (!File.Exists(path))
                 {
-                    var known = _byPath.TryGetValue(key, out var entry);
-
-                    if (exists && !known)
-                    {
-                        var e = new SoundEntry { FilePath = path };
-                        AudioFileMetadataReader.Populate(e);
-                        _data.Sounds.Add(e);
-                        _byPath[key] = e;
-                        _byId[e.Id] = e;
-                        added++;
-                    }
-                    else if (exists && known)
-                    {
-                        if (AudioFileMetadataReader.NeedsRefresh(entry!))
-                            AudioFileMetadataReader.Populate(entry!);
-                    }
-                    else if (!exists && known)
-                    {
-                        if (HasUserData(entry!))
-                        {
-                            entry!.IsMissing = true;
-                        }
-                        else
-                        {
-                            _data.Sounds.Remove(entry!);
-                            _byPath.Remove(key);
-                            _byId.Remove(entry!.Id);
-                        }
-                        removed++;
-                    }
-
-                    _dirty = true;
+                    if (known is not null) vanished.Add(key);
+                    continue;
                 }
+
+                if (known is not null)
+                {
+                    if (AudioFileMetadataReader.NeedsRefresh(known)) AudioFileMetadataReader.Populate(known);
+                    stillThere.Add(known);
+                    continue;
+                }
+
+                var entry = new SoundEntry { FilePath = path };
+                AudioFileMetadataReader.Populate(entry);
+                arrived.Add(entry);
             }
             catch (Exception ex)
             {
@@ -816,12 +976,75 @@ public sealed class LibraryService : IDisposable
             }
         }
 
-        if (added > 0 || removed > 0)
+        int added, removed, renamed;
+        var changed = false;
+
+        lock (_gate)
         {
-            Log.Info($"Folder watch: +{added} / -{removed}.");
-            Save();
-            LibraryChanged?.Invoke(this, EventArgs.Empty);
+            var gone = vanished
+                .Select(key => _byPath.TryGetValue(key, out var entry) ? entry : null)
+                .Where(entry => entry is not null)
+                .Select(entry => entry!)
+                .ToList();
+
+            // Renaming a file in Explorer arrives here as one path gone and another come,
+            // a moment apart. Only the full scan knew to read that as a rename; here it was
+            // a loss and a find, and the sound came back as a stranger without its key.
+            renamed = TakeBackMoved(gone, arrived);
+
+            // The two halves do not always arrive together. Moving a file between drives is
+            // a delete now and a create whenever the copy finishes, so a file turning up is
+            // also checked against the sounds that went missing earlier.
+            if (arrived.Count > 0)
+            {
+                var missing = _data.Sounds.Where(e => e.IsMissing).ToList();
+                if (missing.Count > 0) renamed += TakeBackMoved(missing, arrived);
+            }
+
+            foreach (var entry in arrived)
+            {
+                var key = Normalize(entry.FilePath);
+                if (_byPath.ContainsKey(key)) continue;
+
+                _data.Sounds.Add(entry);
+                _byPath[key] = entry;
+                _byId[entry.Id] = entry;
+            }
+
+            foreach (var entry in stillThere)
+            {
+                if (!entry.IsMissing) continue;
+
+                entry.IsMissing = false;
+                changed = true;
+            }
+
+            foreach (var entry in gone)
+            {
+                if (HasUserData(entry))
+                {
+                    entry.IsMissing = true;
+                }
+                else
+                {
+                    _data.Sounds.Remove(entry);
+                    _byPath.Remove(Normalize(entry.FilePath));
+                    _byId.Remove(entry.Id);
+                }
+            }
+
+            added = arrived.Count;
+            removed = gone.Count;
+            changed |= added > 0 || removed > 0 || renamed > 0;
+
+            if (changed || stillThere.Count > 0) _dirty = true;
         }
+
+        if (!changed) return;
+
+        Log.Info($"Folder watch: +{added} / -{removed}" + (renamed > 0 ? $", {renamed} renamed." : "."));
+        Save();
+        LibraryChanged?.Invoke(this, EventArgs.Empty);
     }
 
     // -----------------------------------------------------------------------

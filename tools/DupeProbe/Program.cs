@@ -42,6 +42,15 @@ internal static class Program
         // Nothing like it at all.
         new("Queen - Bohemian Rhapsody", "Ed Sheeran - Galway Girl", 355, 170, false),
 
+        // Titles with no Latin letters in them at all. These used to reduce to nothing and
+        // could not be recognised; two different ones must still be told apart.
+        new("残酷な天使のテーゼ", "残酷な天使のテーゼ", 245, 245, true),
+        new("残酷な天使のテーゼ", "紅蓮の弓矢", 245, 245, false),
+        new("Кино - Группа крови", "Кино - Группа крови", 285, 286, true),
+
+        // Different themes that share nothing but the word "OP" once the Japanese is gone.
+        new("進撃の巨人 OP", "鬼滅の刃 OP", 90, 90, false),
+
         // A length nobody knows: the name has to carry it on its own.
         new("Metallica - Enter Sandman", "Metallica - Enter Sandman (Official Music Video)", 0, 331, true),
     ];

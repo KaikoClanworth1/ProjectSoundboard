@@ -72,7 +72,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             RequestScrollToTop();
         };
 
-        _meterTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        _meterTimer = new DispatcherTimer { Interval = LiveEvery };
         _meterTimer.Tick += (_, _) => UpdateLiveState();
         _meterTimer.Start();
 
@@ -333,11 +333,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 LibraryNodeKind.MostPlayed => sounds.Count(s => s.PlayCount > 0),
                 LibraryNodeKind.RecentlyAdded => Math.Min(sounds.Count, 100),
                 LibraryNodeKind.Problems => sounds.Count(s => s.IsMissing || s.IsBroken),
-                LibraryNodeKind.Group when node.GroupId is not null =>
-                    sounds.Count(s => s.GroupId is not null &&
-                                      _services.Library.GetGroupTree(node.GroupId).Contains(s.GroupId)),
+                LibraryNodeKind.Group when node.GroupId is not null => CountIn(node.GroupId),
                 _ => 0
             };
+        }
+
+        // The group's family is worked out once per group, not once per sound per group.
+        // Asking for it inside the count took the library's lock and built a new set for
+        // every sound in the library, for every group in the sidebar — seventeen thousand
+        // times here, and the best part of a million for a library of twenty thousand.
+        int CountIn(string groupId)
+        {
+            var family = _services.Library.GetGroupTree(groupId);
+            return sounds.Count(s => s.GroupId is not null && family.Contains(s.GroupId));
         }
     }
 
@@ -427,7 +435,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private SoundViewModel GetOrCreate(SoundEntry entry)
     {
-        if (_viewModelCache.TryGetValue(entry.Id, out var existing))
+        // The same sound, and the same object. Restoring a backup replaces every entry
+        // with a new one carrying the same id, and a wrapper still holding the old one
+        // would go on showing it — and writing renames, favourites and volumes into an
+        // entry that is no longer part of the library and will never be saved.
+        if (_viewModelCache.TryGetValue(entry.Id, out var existing) && ReferenceEquals(existing.Entry, entry))
         {
             existing.GroupName = _services.Library.GetGroup(entry.GroupId)?.Name;
             return existing;
@@ -463,8 +475,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task InitialScanAsync()
     {
-        if (!_services.Settings.Settings.Library.ScanOnStartup) return;
         if (_services.Settings.Settings.Library.Folders.Count == 0) return;
+
+        // Watching does not depend on scanning. With the scan on start switched off the
+        // folders were only ever watched by accident — the settings page loading its own
+        // "watch folders" switch counted as somebody turning it on.
+        if (!_services.Settings.Settings.Library.ScanOnStartup)
+        {
+            _services.Library.StartWatching();
+            return;
+        }
 
         await RescanAsync();
 
@@ -476,19 +496,43 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public async Task RescanAsync()
     {
         _scanCts?.Cancel();
-        _scanCts = new CancellationTokenSource();
+
+        var earlier = _scanTask;
+        var mine = _scanCts = new CancellationTokenSource();
 
         IsScanning = true;
-        try
+        _scanTask = Run();
+        await _scanTask;
+
+        async Task Run()
         {
-            await _services.Library.ScanAsync(_scanCts.Token);
-        }
-        finally
-        {
-            IsScanning = false;
-            ScanStatus = null;
+            // Wait for the one that was just cancelled to actually stop. A scan refuses to
+            // start while another is running, so asking straight away cancelled the first
+            // and started nothing: adding a folder, or pressing F5, while the scan at start
+            // was still going left that folder unscanned.
+            if (earlier is not null)
+            {
+                try { await earlier; }
+                catch { /* it was cancelled; that is what was asked for */ }
+            }
+
+            try
+            {
+                await _services.Library.ScanAsync(mine.Token);
+            }
+            finally
+            {
+                // Only the latest one gets to say scanning has finished.
+                if (ReferenceEquals(_scanCts, mine))
+                {
+                    IsScanning = false;
+                    ScanStatus = null;
+                }
+            }
         }
     }
+
+    private Task? _scanTask;
 
     private void OnScanProgress(object? sender, ScanProgress e)
     {
@@ -537,33 +581,74 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// Check the outputs and the microphone are what the settings ask for, and reopen what
     /// is not. Whatever is playing is carried across, the same way it is for a preset.
     /// </summary>
-    private void WatchAudio()
+    private async void WatchAudio()
     {
-        if (_disposed) return;
+        if (_disposed || _reopening) return;
 
         if (_audioWatch.Interval != AudioWatchEvery) _audioWatch.Interval = AudioWatchEvery;
 
-        var supervisor = _services.Supervisor;
-        var health = supervisor.Check(() => ReroutePlayback(_services.HealAudio));
-
-        if (health is AudioHealth.Healthy or AudioHealth.Waiting) return;
-
-        Audio.RefreshAfterRecovery();
-        Microphone.RefreshDevices();
-        RefreshCableBranding();
-
-        // Said on the first failure and on recovery. While it keeps failing it is retried
-        // quietly: the same line every few seconds is not information.
-        if (health == AudioHealth.Recovered) StatusMessage = DescribeOutputs();
-        else if (supervisor.Failures == 1) StatusMessage = DescribeOutputs();
-
-        // Shuffle was left with nothing to play on. There is something now.
-        if (health == AudioHealth.Recovered && _shuffleWaitingForOutput && ShuffleEnabled &&
-            _services.Engine.HasRunningOutput && !_services.Engine.IsAnythingPlaying)
+        try
         {
-            AdvanceShuffle();
+            var supervisor = _services.Supervisor;
+            var health = supervisor.Look();
+
+            if (health == AudioHealth.Due)
+            {
+                // Reopened away from the interface. Opening a device that is half way
+                // through reconnecting can take seconds, and this happens by itself, while
+                // somebody is in the middle of something else — nothing they did should
+                // freeze because a headset blinked.
+                _reopening = true;
+
+                var move = BeginReroute();
+
+                try
+                {
+                    await Task.Run(_services.HealAudio);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"Reopening the audio devices failed: {ex.Message}");
+                }
+
+                if (_disposed) return;
+
+                CompleteReroute(move);
+                health = supervisor.Reopened();
+            }
+
+            if (health is AudioHealth.Healthy or AudioHealth.Waiting) return;
+
+            Audio.RefreshAfterRecovery();
+            Microphone.RefreshDevices();
+            RefreshCableBranding();
+
+            // Said on the first failure and on recovery. While it keeps failing it is
+            // retried quietly: the same line every few seconds is not information.
+            if (health == AudioHealth.Recovered) StatusMessage = DescribeOutputs();
+            else if (supervisor.Failures == 1) StatusMessage = DescribeOutputs();
+
+            // Shuffle was left with nothing to play on. There is something now.
+            if (health == AudioHealth.Recovered && _shuffleWaitingForOutput && ShuffleEnabled &&
+                _services.Engine.HasRunningOutput && !_services.Engine.IsAnythingPlaying)
+            {
+                AdvanceShuffle();
+            }
+        }
+        catch (Exception ex)
+        {
+            // Nothing above should throw, and this is a timer on the interface thread: if
+            // something did, it would end the app over a device nobody was even using.
+            Log.Error("Watching the audio devices failed", ex);
+        }
+        finally
+        {
+            _reopening = false;
         }
     }
+
+    /// <summary>A reopen is under way on another thread; looking again now would start a second.</summary>
+    private bool _reopening;
 
     /// <summary>What the outputs ended up doing, in terms of the devices somebody chose.</summary>
     private string DescribeOutputs()
@@ -695,7 +780,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (handle is null) return null;
 
         _services.Library.RecordPlayed(sound.Entry);
-        sound.RefreshAll();
+        sound.NotifyPlayed();
         SyncPlayingState();
         return handle;
     }
@@ -777,10 +862,26 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     public void ReroutePlayback(Action reconfigure)
     {
+        var move = BeginReroute();
+        reconfigure();
+        CompleteReroute(move);
+    }
+
+    /// <summary>What has to be remembered across a change to the outputs.</summary>
+    private sealed record PendingMove(PlaybackHandle? Followed, AudioEngine.RerouteTicket Ticket);
+
+    private PendingMove BeginReroute()
+    {
         var followed = _shuffleHandle;
         DetachShuffleHandle();
 
-        var moved = _services.Engine.Reroute(reconfigure, id => _services.Library.GetById(id));
+        return new PendingMove(followed, _services.Engine.BeginReroute());
+    }
+
+    private void CompleteReroute(PendingMove move)
+    {
+        var followed = move.Followed;
+        var moved = _services.Engine.CompleteReroute(move.Ticket, id => _services.Library.GetById(id));
 
         if (followed is not null)
         {
@@ -1170,9 +1271,40 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _cableOutputName = cable?.Output.Name;
     }
 
+    private static readonly TimeSpan LiveEvery = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan LiveEveryWhenHidden = TimeSpan.FromMilliseconds(1000);
+
+    private bool _interfaceShown = true;
+
+    /// <summary>
+    /// Whether the window is somewhere it can be seen. Minimised or in the tray, the level
+    /// meters and progress bars are being worked out twenty times a second for nobody, and
+    /// a soundboard spends most of its life exactly there, behind a game.
+    /// </summary>
+    public bool InterfaceShown
+    {
+        get => _interfaceShown;
+        set
+        {
+            if (_interfaceShown == value) return;
+
+            _interfaceShown = value;
+            _meterTimer.Interval = value ? LiveEvery : LiveEveryWhenHidden;
+
+            // Straight away on the way back, rather than showing a second-old picture.
+            if (value) UpdateLiveState();
+        }
+    }
+
     private void UpdateLiveState()
     {
         if (_disposed) return;
+
+        // Saving is not something that only matters when the window is showing.
+        _services.Settings.FlushIfDue();
+        _services.Library.SaveIfDue();
+
+        if (!_interfaceShown) return;
 
         var engine = _services.Engine;
 
@@ -1213,9 +1345,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Properties.UpdateLive();
         Audio.UpdateLive();
         Microphone.UpdateLive();
-
-        _services.Settings.FlushIfDue();
-        _services.Library.SaveIfDirty();
     }
 
     // -----------------------------------------------------------------------

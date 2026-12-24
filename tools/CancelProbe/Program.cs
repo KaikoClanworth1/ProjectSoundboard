@@ -42,7 +42,7 @@ internal static class Program
     {
         var closed = false;
 
-        var window = new Window { Width = 200, Height = 100, ShowInTaskbar = false, Left = -2000 };
+        var window = new Window { Width = 200, Height = 100, ShowInTaskbar = false, ShowActivated = false, Left = -32000, Top = -32000 };
         var cancel = new Button { Content = "Cancel", IsCancel = true };
 
         cancel.Click += (_, e) =>
@@ -98,7 +98,7 @@ internal static class Program
     {
         Exception? escaped = null;
 
-        var window = new Window { Width = 200, Height = 100, ShowInTaskbar = false, Left = -2000 };
+        var window = new Window { Width = 200, Height = 100, ShowInTaskbar = false, ShowActivated = false, Left = -32000, Top = -32000 };
 
         window.Loaded += (_, _) => window.Dispatcher.BeginInvoke(new Action(() =>
         {
@@ -130,7 +130,7 @@ internal static class Program
     /// </summary>
     private static int SettingDialogResultAfterClose()
     {
-        var window = new Window { Width = 200, Height = 100, ShowInTaskbar = false, Left = -2000 };
+        var window = new Window { Width = 200, Height = 100, ShowInTaskbar = false, ShowActivated = false, Left = -32000, Top = -32000 };
 
         window.Show();
         Pump();

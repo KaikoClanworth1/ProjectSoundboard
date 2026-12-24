@@ -21,9 +21,36 @@ namespace WatchProbe;
 /// </summary>
 internal static class Program
 {
-    [STAThread]
-    private static int Main()
+    /// <summary>
+    /// How long the parts of starting up take, with whatever settings and library have been
+    /// put in this probe's own Data folder. Run it with a copy of a real one: an empty
+    /// library starts instantly whatever the code does.
+    /// </summary>
+    private static int Startup()
     {
+        _ = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var services = AppServices.Initialise();
+        var loaded = clock.Elapsed.TotalMilliseconds;
+
+        clock.Restart();
+        using var viewModel = new MainViewModel(services);
+        var built = clock.Elapsed.TotalMilliseconds;
+
+        Console.WriteLine($"  library              : {services.Library.Count} sounds");
+        Console.WriteLine($"  services             : {loaded:0} ms");
+        Console.WriteLine($"  main view model      : {built:0} ms");
+
+        services.Dispose();
+        return 0;
+    }
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        if (args.Length > 0 && args[0] == "--startup") return Startup();
+
         var failures = 0;
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
 

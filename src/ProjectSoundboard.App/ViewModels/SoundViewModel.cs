@@ -93,6 +93,13 @@ public sealed partial class SoundViewModel : ObservableObject
         }
     }
 
+    /// <summary>
+    /// The sound was just played. All that changed is how many times, so that is all that
+    /// is said — the full refresh below throws the artwork away to be read from disk again
+    /// and announces twenty-one things, and playing a sound did both, every time.
+    /// </summary>
+    public void NotifyPlayed() => OnPropertyChanged(nameof(PlayCount));
+
     /// <summary>Re-read everything that can change from the properties panel.</summary>
     public void RefreshAll()
     {

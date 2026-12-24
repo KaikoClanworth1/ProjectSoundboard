@@ -102,6 +102,19 @@ public partial class UpdateDialog : Window
         ErrorText.Visibility = Visibility.Visible;
     }
 
+    /// <summary>
+    /// Closing the window stops the download with it. Closed with the X or Alt+F4 while one
+    /// was running, it carried on unseen — and when it finished, it installed the update and
+    /// restarted the app, some minutes after the window asking about it had been dismissed.
+    /// </summary>
+    protected override void OnClosed(EventArgs e)
+    {
+        try { _cts?.Cancel(); }
+        catch (ObjectDisposedException) { /* already finished */ }
+
+        base.OnClosed(e);
+    }
+
     private void OnSkip(object sender, RoutedEventArgs e)
     {
         _updates.SkipVersion(_update.Version);

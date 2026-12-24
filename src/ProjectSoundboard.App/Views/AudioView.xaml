@@ -415,7 +415,7 @@
                                         <Run Text="{Binding BufferSizeMs}"/><Run Text=" ms"/>
                                     </TextBlock>
                                 </Grid>
-                                <Slider Minimum="5" Maximum="200" Value="{Binding BufferSizeMs}"
+                                <Slider Minimum="5" Maximum="200" Value="{Binding BufferSizeMs, Delay=350}"
                                         TickFrequency="5" IsSnapToTickEnabled="True"
                                         AutomationProperties.Name="Buffer size in milliseconds"/>
                                 <TextBlock Style="{StaticResource MutedText}" Margin="0,4,0,0" TextWrapping="Wrap"

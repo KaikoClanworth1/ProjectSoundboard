@@ -14,7 +14,10 @@ public enum AudioHealth
     Failing,
 
     /// <summary>Something is wrong and it is not yet time to try again.</summary>
-    Waiting
+    Waiting,
+
+    /// <summary>Something is wrong and it is time to reopen. Do so, then say it was done.</summary>
+    Due
 }
 
 /// <summary>
@@ -90,14 +93,38 @@ public sealed class AudioSupervisor : IDisposable
     }
 
     /// <summary>
-    /// Look, and have it put right if it is wrong. Call about once a second, and when
-    /// <see cref="LookNow"/> is raised, always from the thread that applies audio settings.
+    /// Look, and have it put right if it is wrong, all in one go. For anything that can
+    /// afford to wait while a device is reopened.
     /// </summary>
     /// <param name="reopen">
     /// Brings the outputs and the microphone back in line with the settings. Only called
     /// when something is wrong and it is time to try.
     /// </param>
     public AudioHealth Check(Action reopen)
+    {
+        var health = Look();
+        if (health != AudioHealth.Due) return health;
+
+        try
+        {
+            reopen();
+        }
+        catch (Exception ex)
+        {
+            // Opening a device that is half way through disappearing can throw from places
+            // nobody thought to guard. It is retried either way.
+            Log.Warn($"Reopening the audio devices failed: {ex.Message}");
+        }
+
+        return Reopened();
+    }
+
+    /// <summary>
+    /// Look, without doing anything about it. Call about once a second, and when
+    /// <see cref="LookNow"/> is raised, always from the same thread. <see cref="AudioHealth.Due"/>
+    /// means reopen now — wherever that is best done — and then call <see cref="Reopened"/>.
+    /// </summary>
+    public AudioHealth Look()
     {
         if (_disposed) return AudioHealth.Healthy;
 
@@ -113,18 +140,15 @@ public sealed class AudioSupervisor : IDisposable
 
         _wasWrong = true;
 
-        if (Environment.TickCount64 < Volatile.Read(ref _notBefore)) return AudioHealth.Waiting;
+        return Environment.TickCount64 < Volatile.Read(ref _notBefore)
+            ? AudioHealth.Waiting
+            : AudioHealth.Due;
+    }
 
-        try
-        {
-            reopen();
-        }
-        catch (Exception ex)
-        {
-            // Opening a device that is half way through disappearing can throw from places
-            // nobody thought to guard. It is retried either way.
-            Log.Warn($"Reopening the audio devices failed: {ex.Message}");
-        }
+    /// <summary>Say that a reopen was attempted, and find out whether it worked.</summary>
+    public AudioHealth Reopened()
+    {
+        if (_disposed) return AudioHealth.Healthy;
 
         if (!IsWrong())
         {

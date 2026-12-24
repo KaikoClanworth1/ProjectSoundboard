@@ -41,8 +41,8 @@ internal static class Program
             Height = 600,
             // Kept off screen: this is a test rig, not something to look at.
             WindowStartupLocation = WindowStartupLocation.Manual,
-            Left = -4000,
-            Top = -4000,
+            Left = -32000,
+            Top = -32000, ShowActivated = false,
             ShowInTaskbar = false,
             Content = list
         };

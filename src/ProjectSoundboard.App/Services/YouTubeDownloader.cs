@@ -432,9 +432,53 @@ public sealed partial class YouTubeDownloader
 
         var stem = SafeFileName(name);
 
-        // Never quietly write over something already in the library.
-        var target = Unique(Path.Combine(folder, stem + ".mp3"));
+        // Never quietly write over something already in the library — or over another
+        // download that is running right now. The name is claimed here, before anything is
+        // fetched: the file that would show it is taken does not exist until the very end,
+        // so two tracks of a playlist with the same title both saw the name as free and
+        // wrote over each other's audio on the way to it.
+        var target = Claim(Path.Combine(folder, stem + ".mp3"));
         stem = Path.GetFileNameWithoutExtension(target);
+
+        try
+        {
+            return await DownloadClaimedAsync(url, folder, stem, target, bitrateKbps, progress, ct, withArtwork)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            InProgress.TryRemove(target, out _);
+        }
+    }
+
+    /// <summary>Names being downloaded to at this moment, by any download in the app.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> InProgress =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>A name nothing on disk has and no other download is using, now reserved.</summary>
+    private static string Claim(string path)
+    {
+        var folder = Path.GetDirectoryName(path)!;
+        var stem = Path.GetFileNameWithoutExtension(path);
+        var extension = Path.GetExtension(path);
+
+        for (var n = 1; n < 1000; n++)
+        {
+            var candidate = n == 1 ? path : Path.Combine(folder, $"{stem} ({n}){extension}");
+
+            if (File.Exists(candidate)) continue;
+            if (InProgress.TryAdd(candidate, 0)) return candidate;
+        }
+
+        var last = Path.Combine(folder, $"{stem} ({Guid.NewGuid():N}){extension}");
+        InProgress.TryAdd(last, 0);
+        return last;
+    }
+
+    private async Task<string?> DownloadClaimedAsync(
+        string url, string folder, string stem, string target, int bitrateKbps,
+        IProgress<DownloadProgress>? progress, CancellationToken ct, bool withArtwork)
+    {
 
         foreach (var client in ClientFallbacks)
         {
@@ -583,23 +627,6 @@ public sealed partial class YouTubeDownloader
         }
 
         return null;
-    }
-
-    private static string Unique(string path)
-    {
-        if (!File.Exists(path)) return path;
-
-        var folder = Path.GetDirectoryName(path)!;
-        var stem = Path.GetFileNameWithoutExtension(path);
-        var extension = Path.GetExtension(path);
-
-        for (var n = 2; n < 1000; n++)
-        {
-            var candidate = Path.Combine(folder, $"{stem} ({n}){extension}");
-            if (!File.Exists(candidate)) return candidate;
-        }
-
-        return Path.Combine(folder, $"{stem} ({Guid.NewGuid():N}){extension}");
     }
 
     /// <summary>

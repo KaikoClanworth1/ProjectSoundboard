@@ -365,9 +365,16 @@ public partial class YouTubeDownloadWindow : Window
         {
             // Closed while looking.
         }
+        catch (Exception ex)
+        {
+            // Nothing above this can catch it: an exception out of a click handler ends the
+            // app. A link that cannot be read is a message in the window, not a crash.
+            Log.Error("Looking up a link failed", ex);
+            if (IsLoaded) Problem("Could not read that link: " + ex.Message);
+        }
         finally
         {
-            Busy(false);
+            if (IsLoaded) Busy(false);
         }
     }
 

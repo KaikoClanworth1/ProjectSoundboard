@@ -33,6 +33,10 @@ public partial class MainWindow : Window
         Loaded += OnLoaded;
         PreviewKeyDown += OnWindowPreviewKeyDown;
 
+        // Meters and progress bars are only worth drawing while somebody can see them.
+        IsVisibleChanged += (_, _) => TellViewModelWhetherShown();
+        StateChanged += (_, _) => TellViewModelWhetherShown();
+
         ApplyScale();
         ApplyBranding();
         SetUpTray();
@@ -77,6 +81,9 @@ public partial class MainWindow : Window
 
         _viewModel.PlayOrPause();
     }
+
+    private void TellViewModelWhetherShown() =>
+        _viewModel.InterfaceShown = IsVisible && WindowState != WindowState.Minimized;
 
     public MainViewModel ViewModel => _viewModel;
 

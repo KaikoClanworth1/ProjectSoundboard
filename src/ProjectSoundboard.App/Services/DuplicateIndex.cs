@@ -77,6 +77,10 @@ public sealed partial class DuplicateIndex
         return NotLetters().Replace(cleaned, string.Empty).ToLowerInvariant();
     }
 
-    [GeneratedRegex(@"[^a-zA-Z0-9]")]
+    // Letters and digits in any script. Kept to a-z, a title in Japanese, Korean or Russian
+    // reduced to nothing at all and could never be recognised, and one that mixed scripts
+    // was compared on whatever Latin happened to be left in it — which for an anime theme
+    // is often just "op".
+    [GeneratedRegex(@"[^\p{L}\p{Nd}]")]
     private static partial Regex NotLetters();
 }

@@ -117,6 +117,15 @@ public sealed class AudioEngine : IDisposable
     /// <summary>Open (or reopen) both buses from the current settings.</summary>
     public void ApplyAudioSettings()
     {
+        // One at a time. A device being reopened in the background because it dropped out
+        // and somebody changing a setting can now land on the same moment.
+        lock (_applyGate) ApplyAudioSettingsCore();
+    }
+
+    private readonly Lock _applyGate = new();
+
+    private void ApplyAudioSettingsCore()
+    {
         var audio = _settings.Settings.Audio;
         var perf = _settings.Settings.Performance;
 
@@ -148,12 +157,13 @@ public sealed class AudioEngine : IDisposable
 
             // Left alone only if it is right and alive. A bus on the right device that has
             // stopped taking audio matches every setting and plays nothing.
-            if (bus.Matches(device?.ID, sampleRate, channels, latency) && !_stalled.Contains(bus)) return;
+            bool stalled;
+            lock (_stalled) stalled = _stalled.Remove(bus);
+
+            if (bus.Matches(device?.ID, sampleRate, channels, latency) && !stalled) return;
 
             bus.Start(device, sampleRate, channels, latency);
         }
-
-        _stalled.Clear();
 
         VirtualMicBus.Volume = audio.VirtualMicVolume * audio.MasterVolume;
         MonitorBus.Volume = audio.MonitorVolume * audio.MasterVolume;
@@ -206,7 +216,10 @@ public sealed class AudioEngine : IDisposable
 
             if (bus.CheckStalled())
             {
-                if (_stalled.Add(bus))
+                bool first;
+                lock (_stalled) first = _stalled.Add(bus);
+
+                if (first)
                     Log.Warn($"{bus.Name} bus on '{bus.DeviceName}' has stopped taking audio; reopening it.");
 
                 return true;
@@ -352,7 +365,7 @@ public sealed class AudioEngine : IDisposable
         var started = false;
 
         if (target.HasFlag(PlayTarget.VirtualMic) && VirtualMicBus.IsRunning)
-            started |= AddVoice(handle, VirtualMicBus, entry.FilePath, settings);
+            started |= AddVoice(handle, VirtualMicBus, entry.FilePath, settings, entry.DurationSeconds);
 
         // If both buses ended up on the same physical device — which is what happens by
         // default when no virtual cable is installed — sending the sound to both puts two
@@ -361,7 +374,7 @@ public sealed class AudioEngine : IDisposable
         var wouldDoubleUp = started && OutputsShareDevice;
 
         if (target.HasFlag(PlayTarget.Monitor) && MonitorBus.IsRunning && !wouldDoubleUp)
-            started |= AddVoice(handle, MonitorBus, entry.FilePath, settings);
+            started |= AddVoice(handle, MonitorBus, entry.FilePath, settings, entry.DurationSeconds);
 
         if (!started)
         {
@@ -378,7 +391,13 @@ public sealed class AudioEngine : IDisposable
         handle.Completed += (_, _) =>
         {
             lock (_gate) _active.Remove(handle);
-            handle.DisposeVoices();
+
+            // Not here. This is raised from inside the mixer, on the thread that feeds the
+            // sound card, and closing a streamed sound means waiting for its decoder thread
+            // to finish and its file to close. Doing that here made the sound card wait
+            // too — at the exact moment one sound ends and, usually, another begins.
+            ThreadPool.QueueUserWorkItem(static state => ((PlaybackHandle)state!).DisposeVoices(), handle);
+
             PlaybackChanged?.Invoke(this, EventArgs.Empty);
         };
 
@@ -406,15 +425,49 @@ public sealed class AudioEngine : IDisposable
     /// </summary>
     public IReadOnlyList<Moved> Reroute(Action reconfigure, Func<string, SoundEntry?> find)
     {
+        var ticket = BeginReroute();
+        reconfigure();
+        return CompleteReroute(ticket, find);
+    }
+
+    /// <summary>What was playing, and where it was going, at the moment a change began.</summary>
+    public sealed class RerouteTicket
+    {
+        internal RerouteTicket() { }
+
+        internal List<Parked> Playing { get; init; } = new();
+        internal (bool, string?, int, bool, string?, int) Before { get; init; }
+    }
+
+    /// <summary>
+    /// The first half of <see cref="Reroute"/>, for when the change in the middle is made
+    /// somewhere else. Reopening a device can take seconds — a Bluetooth headset that is
+    /// half way through reconnecting will sit there — and when that happens by itself, with
+    /// nobody having asked for it, it must not be the interface that waits.
+    /// </summary>
+    public RerouteTicket BeginReroute() => new()
+    {
         // Where each one had got to, read before anything moves: a restarted bus throws its
         // voices away, and a voice that has gone has no position left to ask for.
-        var playing = Active
+        Playing = Active
             .Where(h => !h.IsCompleted)
             .Select(h => new Parked(h, h.SoundId, h.FurthestPositionSeconds, h.IsPaused, h.IsPreview, Environment.TickCount64))
-            .ToList();
+            .ToList(),
 
-        var before = Routing();
-        reconfigure();
+        Before = Routing()
+    };
+
+    /// <summary>The second half: pick up, on the outputs as they now are, what was playing.</summary>
+    public IReadOnlyList<Moved> CompleteReroute(RerouteTicket ticket, Func<string, SoundEntry?> find)
+    {
+        var before = ticket.Before;
+
+        // A sound that was still coming out of an output that did not change has moved on
+        // while the other one was being reopened. Its copy on the output that went is
+        // frozen where it stopped, so whichever is further is where it really is.
+        var playing = ticket.Playing
+            .Select(p => p with { At = Math.Max(p.At, p.From.FurthestPositionSeconds) })
+            .ToList();
 
         List<Parked> waiting;
         lock (_gate)
@@ -481,7 +534,7 @@ public sealed class AudioEngine : IDisposable
     }
 
     /// <summary>A sound waiting for an output to play on, and where it had got to.</summary>
-    private sealed record Parked(PlaybackHandle From, string SoundId, double At, bool Paused, bool Preview, long Since);
+    internal sealed record Parked(PlaybackHandle From, string SoundId, double At, bool Paused, bool Preview, long Since);
 
     private readonly List<Parked> _parked = new();
 
@@ -506,7 +559,8 @@ public sealed class AudioEngine : IDisposable
         (VirtualMicBus.IsRunning, VirtualMicBus.DeviceId, VirtualMicBus.Generation,
          MonitorBus.IsRunning, MonitorBus.DeviceId, MonitorBus.Generation);
 
-    private bool AddVoice(PlaybackHandle handle, OutputBus bus, string path, VoiceSettings settings)
+    private bool AddVoice(PlaybackHandle handle, OutputBus bus, string path, VoiceSettings settings,
+                          double knownSeconds)
     {
         if (bus.Format is not { } format) return false;
 
@@ -514,7 +568,14 @@ public sealed class AudioEngine : IDisposable
         {
             VoiceBase voice;
 
-            var cached = Cache.GetOrLoad(path);
+            // A song is too long to hold decoded in memory, and the library already knows
+            // how long it is. Asking the cache anyway opened the file just to read its
+            // length and close it again — once for each output — before it was opened a
+            // third and fourth time to actually play. A second of slack, because the
+            // length in the tags and the length the decoder reports can differ slightly.
+            var tooLong = knownSeconds > Cache.MaxCacheableSeconds + 1;
+
+            var cached = tooLong ? Cache.TryGet(path) : Cache.GetOrLoad(path);
             if (cached is not null)
             {
                 // Reuse the analysis we already did when decoding.

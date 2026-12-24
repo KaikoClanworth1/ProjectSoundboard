@@ -76,6 +76,22 @@ internal static class Program
         failures += Check("Desk: push to talk", mic.PushToTalkEnabled, true);
         failures += Check("Desk: master volume", audio.MasterVolume, 1.0f);
 
+        // ---- updating a preset from how things are set now -----------------------
+        Console.WriteLine();
+
+        mic.InputGain = 1.25f;
+        mic.MonitorVolume = 0.33f;
+        mic.PushToTalkEnabled = false;
+        presets.UpdateFromCurrent(desk, _ => "Desk mic");
+
+        // Away, and back, so what comes back can only have come from the preset.
+        presets.Apply(vr);
+        presets.Apply(desk);
+
+        failures += Check("Updated: input gain", mic.InputGain, 1.25f);
+        failures += Check("Updated: monitor volume", mic.MonitorVolume, 0.33f);
+        failures += Check("Updated: push to talk", mic.PushToTalkEnabled, false);
+
         // ---- the processing is not a preset's business -------------------------
         Console.WriteLine();
 

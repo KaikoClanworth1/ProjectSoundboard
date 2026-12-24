@@ -68,7 +68,7 @@ internal static class Program
             new Binding(nameof(DevicePage.Selected)) { Source = model, Mode = BindingMode.TwoWay });
 
         // A window so the binding is live, exactly as it is on the real pages.
-        var window = new Window { Width = 200, Height = 100, Left = -4000, Top = -4000, Content = combo };
+        var window = new Window { Width = 200, Height = 100, Left = -32000, Top = -32000, ShowInTaskbar = false, ShowActivated = false, Content = combo };
         window.Show();
 
         model.Devices.Add("microphone-1");

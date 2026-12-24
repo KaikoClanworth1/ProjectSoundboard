@@ -330,9 +330,16 @@ public sealed partial class SettingsViewModel : ObservableObject
         _loading = false;
     }
 
-    private void Save()
+    /// <summary>
+    /// Write the page back to the settings. False while the page is being filled in from
+    /// them: every value arriving looks exactly like somebody changing it, and the handlers
+    /// below use this to tell the two apart. Without that, opening the app ran the library
+    /// search six times over, applied the theme four times and set the folder watchers up
+    /// twice, all before the window had been drawn.
+    /// </summary>
+    private bool Save()
     {
-        if (_loading) return;
+        if (_loading) return false;
 
         var s = _services.Settings.Settings;
 
@@ -428,17 +435,18 @@ public sealed partial class SettingsViewModel : ObservableObject
         _services.Engine.Cache.MaxCacheableSeconds = Math.Clamp(s.Performance.MaxCachedSoundSeconds, 1, 600);
 
         _services.Settings.Save();
+        return true;
     }
 
     // ---- reactions --------------------------------------------------------
 
-    partial void OnThemeChanged(AppTheme value) { Save(); _services.Theme.Apply(); }
-    partial void OnAccentColorChanged(string value) { Save(); _services.Theme.Apply(); }
-    partial void OnHighContrastChanged(bool value) { Save(); _services.Theme.Apply(); }
-    partial void OnColorBlindModeChanged(ColorBlindMode value) { Save(); _services.Theme.Apply(); }
-    partial void OnUiScaleChanged(double value) { Save(); ScaleChanged?.Invoke(this, EventArgs.Empty); }
-    partial void OnLargeTextChanged(bool value) { Save(); ScaleChanged?.Invoke(this, EventArgs.Empty); }
-    partial void OnTextScaleChanged(double value) { Save(); ScaleChanged?.Invoke(this, EventArgs.Empty); }
+    partial void OnThemeChanged(AppTheme value) { if (!Save()) return; _services.Theme.Apply(); }
+    partial void OnAccentColorChanged(string value) { if (!Save()) return; _services.Theme.Apply(); }
+    partial void OnHighContrastChanged(bool value) { if (!Save()) return; _services.Theme.Apply(); }
+    partial void OnColorBlindModeChanged(ColorBlindMode value) { if (!Save()) return; _services.Theme.Apply(); }
+    partial void OnUiScaleChanged(double value) { if (!Save()) return; ScaleChanged?.Invoke(this, EventArgs.Empty); }
+    partial void OnLargeTextChanged(bool value) { if (!Save()) return; ScaleChanged?.Invoke(this, EventArgs.Empty); }
+    partial void OnTextScaleChanged(double value) { if (!Save()) return; ScaleChanged?.Invoke(this, EventArgs.Empty); }
 
     partial void OnStartWithWindowsChanged(bool value)
     {
@@ -448,17 +456,17 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     partial void OnWatchFoldersChanged(bool value)
     {
-        Save();
+        if (!Save()) return;
         if (value) _services.Library.StartWatching();
         else _services.Library.StopWatching();
     }
 
-    partial void OnShowSoundImagesChanged(bool value) { Save(); _main.RefreshResults(); }
-    partial void OnFuzzyMatchingChanged(bool value) { Save(); _main.RefreshResults(); }
-    partial void OnSearchFileNameChanged(bool value) { Save(); _main.RefreshResults(); }
-    partial void OnSearchDisplayNameChanged(bool value) { Save(); _main.RefreshResults(); }
-    partial void OnSearchTagsChanged(bool value) { Save(); _main.RefreshResults(); }
-    partial void OnSearchGroupChanged(bool value) { Save(); _main.RefreshResults(); }
+    partial void OnShowSoundImagesChanged(bool value) { if (!Save()) return; _main.RefreshResults(); }
+    partial void OnFuzzyMatchingChanged(bool value) { if (!Save()) return; _main.RefreshResults(); }
+    partial void OnSearchFileNameChanged(bool value) { if (!Save()) return; _main.RefreshResults(); }
+    partial void OnSearchDisplayNameChanged(bool value) { if (!Save()) return; _main.RefreshResults(); }
+    partial void OnSearchTagsChanged(bool value) { if (!Save()) return; _main.RefreshResults(); }
+    partial void OnSearchGroupChanged(bool value) { if (!Save()) return; _main.RefreshResults(); }
 
     partial void OnStartMinimizedChanged(bool value) => Save();
     partial void OnMinimizeToTrayChanged(bool value) => Save();
@@ -469,9 +477,9 @@ public sealed partial class SettingsViewModel : ObservableObject
     partial void OnShowWaveformInPanelChanged(bool value) => Save();
     partial void OnPlaybackModeChanged(PlaybackMode value)
     {
-        Save();
+        var changedByHand = Save();
         OnPropertyChanged(nameof(AutoStopPrevious));
-        _main.NotifyPlaybackModeChanged();
+        if (changedByHand) _main.NotifyPlaybackModeChanged();
     }
 
     /// <summary>Plain-language view over the playback mode; see MainViewModel for the rationale.</summary>
@@ -946,6 +954,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         {
             _services.Backup.ImportBundle(path);
             Load();
+            ApplyReloaded();
             RefreshFolders();
             RefreshBackups();
             _services.Theme.Apply();
@@ -1140,6 +1149,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         if (wizard.ShowDialog() != true) return;
 
         Load();
+        ApplyReloaded();
         RefreshFolders();
         _services.Theme.Apply();
         _services.StartAudio();
@@ -1177,9 +1187,25 @@ public sealed partial class SettingsViewModel : ObservableObject
         _services.Settings.Save();
 
         Load();
+        ApplyReloaded();
         _services.Theme.Apply();
         _services.Overlay.Apply();
+        _main.RefreshResults();
         StatusText = "Settings reset. A backup was saved first.";
+    }
+
+    /// <summary>
+    /// The parts of a wholesale reload — a restore, a reset — that used to happen as a side
+    /// effect of every value being set, back when loading a value was indistinguishable from
+    /// changing it. They are asked for by name now, once, instead of falling out of that.
+    /// </summary>
+    private void ApplyReloaded()
+    {
+        ScaleChanged?.Invoke(this, EventArgs.Empty);
+        _main.NotifyPlaybackModeChanged();
+
+        if (WatchFolders) _services.Library.StartWatching();
+        else _services.Library.StopWatching();
     }
 
     private void ApplyRunAtStartup(bool enable)

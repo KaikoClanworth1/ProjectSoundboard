@@ -38,6 +38,9 @@ public sealed class CachedSound
     public float Peak { get; init; }
 
     internal long LastUsedTicks;
+
+    /// <summary>Size and last-written time of the file this was decoded from.</summary>
+    internal (long Size, long Ticks) Stamp;
 }
 
 /// <summary>
@@ -90,7 +93,16 @@ public sealed class SoundCache
     public CachedSound? GetOrLoad(string path)
     {
         var existing = TryGet(path);
-        if (existing is not null) return existing;
+
+        if (existing is not null)
+        {
+            // Still the file that was decoded? A sound trimmed or re-exported in an editor
+            // and saved over itself kept playing the old audio until the app was restarted,
+            // because nothing ever looked at the file again once it was in memory.
+            if (existing.Stamp == StampOf(path)) return existing;
+
+            Remove(path);
+        }
 
         var lazy = _loading.GetOrAdd(path, p => new Lazy<CachedSound?>(
             () => Decode(p), LazyThreadSafetyMode.ExecutionAndPublication));
@@ -177,7 +189,8 @@ public sealed class SoundCache
                 SampleCount = count,
                 SampleRate = SampleRate,
                 Channels = Channels,
-                Peak = peak
+                Peak = peak,
+                Stamp = StampOf(path)
             };
         }
         catch (Exception ex)
@@ -218,6 +231,19 @@ public sealed class SoundCache
         }
 
         Log.Debug($"Sound cache trimmed to {UsedBytes / 1024 / 1024} MB ({_cache.Count} sounds).");
+    }
+
+    private static (long Size, long Ticks) StampOf(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? (info.Length, info.LastWriteTimeUtc.Ticks) : default;
+        }
+        catch
+        {
+            return default;
+        }
     }
 
     public void Remove(string path)

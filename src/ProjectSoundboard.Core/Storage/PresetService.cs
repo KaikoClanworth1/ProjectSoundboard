@@ -149,6 +149,14 @@ public sealed class PresetService
         to.MicInputDeviceId = from.MicInputDeviceId;
         to.MicPassthroughEnabled = from.MicPassthroughEnabled;
         to.MicMonitorEnabled = from.MicMonitorEnabled;
+
+        // These were added to what a preset holds and to what it applies, and not here, so
+        // "update this preset" saved the devices and quietly kept the old microphone levels.
+        to.MicInputGain = from.MicInputGain;
+        to.MicOutputGain = from.MicOutputGain;
+        to.MicMonitorVolume = from.MicMonitorVolume;
+        to.MicPushToTalkEnabled = from.MicPushToTalkEnabled;
+
         to.VirtualMicDeviceName = from.VirtualMicDeviceName;
         to.MonitorDeviceName = from.MonitorDeviceName;
         to.MicInputDeviceName = from.MicInputDeviceName;
